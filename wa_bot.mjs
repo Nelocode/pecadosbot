@@ -284,6 +284,8 @@ async function startBot() {
   callHealth.record({ type: 'connection', state: 'connecting' });
 
   const sock = makeWASocket({
+    // Revisión de WhatsApp Web compatible con Baileys 7.0.0-rc14.
+    version: [2, 3000, 1056491763],
     auth: state,
     syncFullHistory: false,
     markOnlineOnConnect: true,
