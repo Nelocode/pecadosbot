@@ -158,3 +158,27 @@ detector es conservador y no pretende acertar en todos los textos breves o mezcl
 El estado persistente guarda únicamente el idioma, su origen y, cuando aplica,
 un candidato con su contador. No guarda el texto, los tokens ni las reglas que
 coincidieron.
+
+## Modo de prueba de conversaciones
+
+El ensayo selecciona destinatarios independientes para **WhatsApp**, **Telegram
+User Bot** y **Telegram BotFather**, hasta **20 por transporte**. Sólo esos
+contactos usan fases, idioma y deduplicación separados; los demás continúan en
+producción. Si el canal está vinculado, las respuestas del ensayo son mensajes
+reales.
+
+WhatsApp requiere el número internacional del celular cliente. Telegram requiere
+el ID positivo y verificado del chat privado cliente, no el `api_id`, teléfono o
+nombre de usuario. Se usan las cuentas o bots existentes, sin crear credenciales
+ni sesiones nuevas.
+
+Guardar o reiniciar abre una nueva generación de ensayo para todos los
+transportes seleccionados del servicio; desactivar recupera el historial
+productivo previo. Estas acciones no reinician los procesos ni borran
+sesiones o conversaciones reales. Se retiró el reinicio de la conversación real
+más reciente y la selección de idioma sobre ese historial.
+
+Consulta
+[CONVERSATION_TESTING.md](CONVERSATION_TESTING.md) para selección, persistencia,
+revocación y límites, incluido el bloqueo de identidades WhatsApp no resolubles
+y de configuraciones inválidas.

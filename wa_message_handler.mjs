@@ -7,6 +7,31 @@ import { randomUUID } from 'node:crypto';
 import { settleWithTimeout } from './keyed_serial_queue.mjs';
 import { toWhatsAppAudioContent, toWhatsAppVideoContent } from './wa_audio_delivery.mjs';
 import { provisionalLanguageFromWhatsAppIdentity } from './whatsapp_language_hint.mjs';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { WhatsAppDeliveryBlockedError } from './wa_delivery_safety.mjs';
+
+// Pacing and the global delivery queue may outlive the event handler. Keep the
+// captured policy attached to those promises and check at the transport edge.
+export function createWhatsAppConversationEffects(isCurrent) {
+  const context = new AsyncLocalStorage();
+  function assertCurrent() {
+    const conversation = context.getStore();
+    if (!conversation || !isCurrent(conversation)) {
+      throw new WhatsAppDeliveryBlockedError('conversation_policy_changed');
+    }
+  }
+  return {
+    run(conversation, operation) {
+      return context.run(conversation, () => {
+        assertCurrent();
+        return operation();
+      });
+    },
+    assertCurrent,
+  };
+}
+
+const LEGACY_CONVERSATION = Object.freeze({ scope: 'prod', revision: 'legacy' });
 
 const DEFAULT_CONTACT_RESOLUTION_TIMEOUT_MS = 5_000;
 const DEFAULT_SEND_TIMEOUT_MS = 20_000;
@@ -135,6 +160,8 @@ export function createWhatsAppMessageHandler({
   detectLanguage,
   markRead = async () => {},
   deliveryAllowed = () => true,
+  resolveConversation = () => LEGACY_CONVERSATION,
+  conversationCurrent = () => true,
   resolvePnForLid = async () => null,
   serializeClaim = async operation => operation(),
   serializeInteraction = async (_contactId, operation) => operation(),
@@ -154,6 +181,9 @@ export function createWhatsAppMessageHandler({
   if (typeof deliveryAllowed !== 'function') {
     throw new TypeError('deliveryAllowed must be a function');
   }
+  if (typeof resolveConversation !== 'function' || typeof conversationCurrent !== 'function') {
+    throw new TypeError('conversation policy callbacks must be functions');
+  }
   if (typeof serializeClaim !== 'function') {
     throw new TypeError('serializeClaim must be a function');
   }
@@ -171,7 +201,19 @@ export function createWhatsAppMessageHandler({
     throw new TypeError('sendTimeoutMs must be positive');
   }
 
-  async function deliverResponse({ jid, decision, messageKey }) {
+  async function policyAllows(conversation) {
+    try {
+      return Boolean(conversation && conversation.scope !== 'blocked'
+        && await conversationCurrent(conversation));
+    } catch {
+      return false;
+    }
+  }
+
+  async function deliverResponse({ jid, decision, messageKey, conversation }) {
+    if (!await policyAllows(conversation)) {
+      return { status: 'ignored', reason: 'conversation_policy_changed' };
+    }
     const deliveryContext = { trace_id: randomUUID(), response: decision.responseKey };
     const response = getResponseMessage(decision.language, decision.responseKey) || {};
     const result = {
@@ -183,7 +225,7 @@ export function createWhatsAppMessageHandler({
     };
 
     try {
-      await markRead(messageKey);
+      await markRead(messageKey, conversation);
     } catch {
       // Read receipts are best effort and must not prevent a valid response.
       logger.warn?.('[WA] Read receipt failed');
@@ -199,6 +241,9 @@ export function createWhatsAppMessageHandler({
     const order = configured.video ? ['video', 'text', 'audio'] : ['text', 'audio'];
     for (const component of order) {
       if (!configured[component]) continue;
+      if (!await policyAllows(conversation)) {
+        return { ...result, status: 'ignored', reason: 'conversation_policy_changed' };
+      }
       let content;
       try {
         content = await prepare[component]();
@@ -211,9 +256,12 @@ export function createWhatsAppMessageHandler({
         result[component] = 'missing';
         continue;
       }
+      if (!await policyAllows(conversation)) {
+        return { ...result, status: 'ignored', reason: 'conversation_policy_changed' };
+      }
       try {
         await settleWithTimeout(
-          Promise.resolve(sendMessage(jid, content, deliveryContext)),
+          Promise.resolve(sendMessage(jid, content, deliveryContext, conversation)),
           sendTimeoutMs,
           `El envío de ${component} de WhatsApp`,
         );
@@ -302,6 +350,10 @@ export function createWhatsAppMessageHandler({
           normalizeJid(msg?.key?.remoteJidAlt || ''),
           jid,
         ].filter(Boolean);
+        const conversation = await resolveConversation({ contactId: jid, contactAliases });
+        if (!await policyAllows(conversation)) {
+          return { ignored: { status: 'ignored', reason: 'conversation_policy_blocked' } };
+        }
         const detectedResult = interaction.text ? detectLanguage(interaction.text) : null;
         const languageEvidence = (
           detectedResult && typeof detectedResult === 'object' && !Array.isArray(detectedResult)
@@ -310,6 +362,7 @@ export function createWhatsAppMessageHandler({
           ? detectedResult
           : languageEvidence?.language || null;
         const decision = await routeInteraction({
+          conversation,
           contactId: jid,
           contactAliases,
           eventId,
@@ -321,7 +374,7 @@ export function createWhatsAppMessageHandler({
             : provisionalLanguageFromWhatsAppIdentity(contactAliases),
         });
         if (decision?.persisted === false) throw new Error('interaction_state_not_persisted');
-        return { jid, decision };
+        return { jid, decision, conversation };
       });
     } catch {
       logger.error?.('[WA] Interaction state failed');
@@ -334,11 +387,12 @@ export function createWhatsAppMessageHandler({
     }
 
     return serializeInteraction(
-      claimed.decision.contactKey || claimed.jid,
+      `${claimed.conversation.scope === 'test' ? `test:${claimed.conversation.revision}` : 'prod'}:${claimed.decision.contactKey || claimed.jid}`,
       () => deliverResponse({
         jid: claimed.jid,
         decision: claimed.decision,
         messageKey: msg?.key,
+        conversation: claimed.conversation,
       }),
     );
   }

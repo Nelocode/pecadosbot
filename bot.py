@@ -11,6 +11,7 @@ confirma después de la entrega, evitando duplicados sin perder reintentos.
 """
 
 import asyncio
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 import json
 import logging
@@ -59,6 +60,8 @@ from telegram_dispatcher import (
     telegram_queue_wait_ms,
 )
 
+from conversation_test_policy import current, load_policy, state_path
+
 
 from instance_paths import resolve_instance_data_directory
 
@@ -80,6 +83,7 @@ PROFILE_PICTURE_PATH = Path(
     os.environ.get("TG_PROFILE_PICTURE_PATH") or PROFILE_PICTURE_CANONICAL_PATH
 )
 INTERACTION_STATE_FILE = DATA_DIR / "tg_interaction_state.json"
+CONVERSATION_POLICY_FILE = DATA_DIR / "conversation_test_policy.json"
 INTERACTION_HEALTH_FILE = DATA_DIR / "tg_interaction_health.json"
 TELEGRAM_SEND_TIMEOUT_SECONDS = 20
 TELEGRAM_UPLOAD_TIMEOUT_SECONDS = 300
@@ -297,16 +301,40 @@ def update_delivery_health(stage: str, state: str) -> None:
     update_interaction_health(delivery=delivery)
 
 
-async def reject_incoming_call(update) -> str:
+class ConversationPolicyChanged(RuntimeError):
+    """The event's captured conversation route is no longer authorized."""
+
+
+_active_route = ContextVar("telegram_conversation_route", default=None)
+
+
+def _conversation_route(chat_id):
+    return load_policy(CONVERSATION_POLICY_FILE).route("telegram_user", [chat_id])
+
+
+def _ensure_current_route(route=None):
+    route = route if route is not None else _active_route.get()
+    if route is None or not current(route):
+        raise ConversationPolicyChanged("conversation_route_changed")
+    return route
+
+
+async def reject_incoming_call(update, route=None) -> str:
     """Reject one incoming call while duplicate updates share the same RPC."""
 
     if not telegram_identity_verified:
         return "identity_unverified"
+    if route is None:
+        return "policy_changed"
+    if not current(route):
+        return "policy_changed"
     request = incoming_call_discard_request(update, self_user_id=self_user_id)
     if request is None:
         return "not_incoming"
 
     async def discard() -> str:
+        if not current(route):
+            return "policy_changed"
         update_interaction_health(
             call_reject_revision=str(uuid.uuid4()),
             call_reject_status="pending",
@@ -392,6 +420,7 @@ async def _retry_telegram_operation(label: str, operation, *, prepare=None, obse
     for attempt in range(1, TELEGRAM_SEND_RETRIES + 1):
         if not telegram_identity_verified:
             raise RuntimeError("Telegram account identity is not verified")
+        _ensure_current_route()
         if prepare is not None:
             if not uncertain:
                 update_delivery_health(component, "uploading")
@@ -401,6 +430,8 @@ async def _retry_telegram_operation(label: str, operation, *, prepare=None, obse
             except asyncio.CancelledError:
                 update_delivery_health(component, "uncertain" if uncertain else "failed")
                 raise
+            except ConversationPolicyChanged:
+                raise
             except Exception as exc:
                 update_delivery_health(component, "uncertain" if uncertain else "failed")
                 raise RuntimeError(f"telegram_{component}_upload_failed") from exc
@@ -408,6 +439,7 @@ async def _retry_telegram_operation(label: str, operation, *, prepare=None, obse
         if not telegram_identity_verified:
             update_delivery_health(component, "uncertain" if uncertain else "failed")
             raise RuntimeError("Telegram account identity is not verified")
+        _ensure_current_route()
         try:
             started = time.monotonic()
             try:
@@ -420,6 +452,8 @@ async def _retry_telegram_operation(label: str, operation, *, prepare=None, obse
                     observe("rpc_ms", (time.monotonic() - started) * 1000)
             update_delivery_health(component, "sent")
             return result
+        except ConversationPolicyChanged:
+            raise
         except TelegramVideoDeliveryUncertain:
             update_delivery_health(component, "uncertain")
             raise
@@ -460,6 +494,7 @@ async def send_response(
 ) -> None:
     if not telegram_identity_verified:
         raise RuntimeError("Telegram account identity is not verified")
+    _ensure_current_route()
     started = time.monotonic()
     telemetry = {
         "trace_id": str(uuid.uuid4()), "observed_at": 0,
@@ -473,6 +508,7 @@ async def send_response(
         await _send_response_components(
             delivery_peer, response_key, language, delivery_fingerprint, telemetry, context,
         )
+        _ensure_current_route()
         telemetry["outcome"] = "sent"
     except TelegramVideoDeliveryUncertain:
         telemetry["outcome"] = "uncertain"
@@ -561,9 +597,11 @@ async def _send_response_components(
         async def prepare_audio_media():
             nonlocal uploaded_file, uploaded_thumb, cover_prepared
             if uploaded_file is None:
+                _ensure_current_route()
                 uploaded_file = await _upload_file_cached(audio_path, observe=observe)
             if not cover_prepared and AUDIO_COVER_PATH.is_file():
                 try:
+                    _ensure_current_route()
                     uploaded_thumb = await _upload_file_cached(AUDIO_COVER_PATH, observe=observe)
                 except (OSError, errors.RPCError) as exc:
                     _evict_upload_cache(AUDIO_COVER_PATH)
@@ -590,6 +628,7 @@ async def _send_response_components(
                 )
 
             try:
+                _ensure_current_route()
                 return await client(media_request(uploaded_thumb))
             except (errors.TimedOutError, errors.ServerError):
                 raise
@@ -607,6 +646,7 @@ async def _send_response_components(
                 if not telegram_identity_verified:
                     raise RuntimeError("Telegram account identity is not verified")
                 try:
+                    _ensure_current_route()
                     return await client(media_request(None))
                 except (errors.TimedOutError, errors.ServerError):
                     raise
@@ -648,10 +688,12 @@ async def _send_response_components(
             if uploaded_file is None:
                 def describe(size, cache_hit):
                     telemetry.update(video_bytes=size, video_cache_hit=cache_hit)
+                _ensure_current_route()
                 uploaded_file = await _upload_file_cached(video_path, observe=observe, describe=describe)
 
         async def send_video_media():
             nonlocal uploaded_file
+            _ensure_current_route()
             media = types.InputMediaUploadedDocument(
                 file=uploaded_file,
                 mime_type=video_mime_type or "video/mp4",
@@ -696,8 +738,13 @@ async def _send_response_components(
             send_video=send_video_message if video_file else None,
         )
 
+    _ensure_current_route()
     if video_file and not context["video_confirmed"]:
-        async with telegram_typing_activity(client, resolved_peer):
+        async def publish_activity(request):
+            _ensure_current_route()
+            return await client(request)
+
+        async with telegram_typing_activity(publish_activity, resolved_peer):
             await deliver()
     else:
         await deliver()
@@ -706,6 +753,21 @@ async def _send_response_components(
 telegram_dispatcher = TelegramInteractionDispatcher(
     interaction_state, send_response, on_committed=video_delivery_journal.completed,
 )
+_test_dispatchers: dict[str, TelegramInteractionDispatcher] = {}
+
+
+def _dispatcher_for_route(route):
+    _ensure_current_route(route)
+    if route.scope == "prod":
+        return telegram_dispatcher
+    if route.revision not in _test_dispatchers:
+        _test_dispatchers.clear()
+        state = PersistentInteractionState(
+            state_path(INTERACTION_STATE_FILE, route),
+            default_language=DEFAULT_LANGUAGE,
+        )
+        _test_dispatchers[route.revision] = TelegramInteractionDispatcher(state, send_response, on_committed=video_delivery_journal.completed)
+    return _test_dispatchers[route.revision]
 
 
 async def process_interaction(
@@ -717,18 +779,31 @@ async def process_interaction(
     language_evidence: dict[str, object] | None = None,
     provisional_language: str | None = None,
     reply_peer: object | None = None,
+    route=None,
 ) -> None:
     if not telegram_identity_verified:
         return
-    decision = await telegram_dispatcher.dispatch(
-        chat_id=chat_id,
-        event_id=event_id,
-        kind=kind,
-        detected_language=detected_language,
-        language_evidence=language_evidence,
-        provisional_language=provisional_language,
-        reply_peer=reply_peer,
-    )
+    route = route if route is not None else _conversation_route(chat_id)
+    if not current(route):
+        logging.info("Telegram interaction ignored by conversation policy")
+        return
+    token = _active_route.set(route)
+    try:
+        _ensure_current_route(route)
+        decision = await _dispatcher_for_route(route).dispatch(
+            chat_id=chat_id,
+            event_id=(f"test:{route.revision}:{event_id}" if route.scope == "test" else event_id),
+            kind=kind,
+            detected_language=detected_language,
+            language_evidence=language_evidence,
+            provisional_language=provisional_language,
+            reply_peer=reply_peer,
+        )
+    except ConversationPolicyChanged:
+        logging.info("Telegram interaction stopped after conversation policy changed")
+        return
+    finally:
+        _active_route.reset(token)
     if decision.duplicate:
         logging.info("Telegram duplicate interaction ignored")
         return
@@ -767,6 +842,9 @@ async def handle_message(event) -> None:
     """Maneja una vez cada texto, voz, imagen, documento o multimedia."""
     if not await _wait_for_telegram_identity():
         return
+    route = _conversation_route(event.chat_id)
+    if not current(route):
+        return
     try:
         reply_peer = await event.get_input_chat()
     except (ValueError, TypeError):
@@ -792,6 +870,7 @@ async def handle_message(event) -> None:
         language_evidence=language_evidence,
         provisional_language="es",
         reply_peer=interaction.reply_peer,
+        route=route,
     )
 
 
@@ -812,7 +891,12 @@ async def handle_phone_call(update) -> None:
     interaction = requested_call_interaction(update, self_user_id=self_user_id)
     if not interaction:
         return
-    await reject_incoming_call(update)
+    route = _conversation_route(interaction.contact_id)
+    if not current(route):
+        return
+    await reject_incoming_call(update, route)
+    if not current(route):
+        return
     reply_peer, peer_source = await resolve_reply_peer(
         client,
         update,
@@ -825,6 +909,7 @@ async def handle_phone_call(update) -> None:
         kind=interaction.kind,
         provisional_language="es",
         reply_peer=reply_peer,
+        route=route,
     )
 
 
@@ -848,6 +933,9 @@ async def handle_missed_call_service(update) -> None:
         ):
             update_interaction_health(service_call_status="ignored")
         return
+    route = _conversation_route(interaction.contact_id)
+    if not current(route):
+        return
     reply_peer, peer_source = await resolve_reply_peer(
         client,
         update,
@@ -864,6 +952,7 @@ async def handle_missed_call_service(update) -> None:
             kind=interaction.kind,
             provisional_language="es",
             reply_peer=reply_peer,
+            route=route,
         )
     except Exception:
         update_interaction_health(service_call_status="delivery_failed")

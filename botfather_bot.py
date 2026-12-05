@@ -10,6 +10,8 @@ import logging
 import hashlib
 from pathlib import Path
 
+from conversation_test_policy import current, load_policy
+
 from telegram import Update
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
 
@@ -34,6 +36,7 @@ MESSAGES_FILE = DATA_DIR / "messages.json"
 DEFAULT_MESSAGES_FILE = BASE_DIR / "messages.json"
 RESET_TIMEOUT = int(float(os.environ.get("AUTOREPLY_CONVERSATION_TTL_SECONDS", "86400")))
 MAX_USER_STATE_ENTRIES = 10_000
+CONVERSATION_POLICY_FILE = DATA_DIR / "conversation_test_policy.json"
 
 BOT_TOKEN = os.environ.get("AUTOREPLY_BOT_TOKEN")
 
@@ -89,6 +92,47 @@ MESSAGES = load_messages()
 
 # ── Estado por usuario ────────────────────────────────────────────────
 user_state: dict[int, dict] = {}
+# Keep production's existing lifecycle; each rehearsal revision starts separately.
+test_user_states: dict[str, dict[int, dict]] = {}
+_test_recent_events: dict[str, dict[int, list[str]]] = {}
+
+
+def _conversation_route(update):
+    chat = getattr(update, "effective_chat", None)
+    if chat is None or getattr(update, "message", None) is None:
+        return None
+    # Groups retain their existing production behavior, never rehearsal state.
+    private = getattr(chat, "type", None) == "private"
+    identities = [chat.id] if private or getattr(chat, "type", None) is None else []
+    route = load_policy(CONVERSATION_POLICY_FILE).route("telegram_bot", identities)
+    if route.scope == "test" and not private:
+        return None
+    return route
+
+
+def _states_for_route(route):
+    if route.scope == "prod":
+        return user_state
+    if route.revision not in test_user_states:
+        test_user_states.clear()
+    return test_user_states.setdefault(route.revision, {})
+
+
+def _claim_test_event(route, chat_id, message):
+    if route.scope != "test":
+        return True
+    message_id = getattr(message, "message_id", None)
+    if message_id is None:
+        return False
+    key = hashlib.sha256(f"test-event\0{message_id}".encode("utf-8")).hexdigest()
+    if route.revision not in _test_recent_events:
+        _test_recent_events.clear()
+    recent = _test_recent_events.setdefault(route.revision, {}).setdefault(chat_id, [])
+    if key in recent:
+        return False
+    recent.append(key)
+    del recent[:-256]
+    return True
 
 
 def _prune_user_state(keep_chat_id: int | None = None) -> None:
@@ -144,16 +188,28 @@ def load_messages_fresh():
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Silent start — no welcome, user's first message triggers lang detection."""
+    route = _conversation_route(update)
+    if route is None or not current(route):
+        return
     chat_id = update.effective_chat.id
-    if chat_id in user_state:
-        del user_state[chat_id]
+    if not _claim_test_event(route, chat_id, update.message):
+        return
+    states = _states_for_route(route)
+    if chat_id in states:
+        del states[chat_id]
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    route = _conversation_route(update)
+    if route is None or not current(route):
+        return
     chat_id = update.effective_chat.id
+    if not _claim_test_event(route, chat_id, update.message):
+        return
+    states = _states_for_route(route)
 
     now = time.time()
-    state = user_state.get(chat_id)
+    state = states.get(chat_id)
 
     if state is None or is_expired(state):
         if state is not None:
@@ -174,8 +230,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not _claim_message(state, update.message):
             return
         apply_message_language_evidence(state, update.message)
-        user_state[chat_id] = state
-        _prune_user_state(chat_id)
+        states[chat_id] = state
+        if route.scope == "prod":
+            _prune_user_state(chat_id)
         step_to_use = 0
     else:
         if not _claim_message(state, update.message):
@@ -195,6 +252,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         state["step"] = step_to_use
 
     if msg_text:
+        if not current(route):
+            return
         await update.message.reply_text(msg_text)
 
     if audio_file:
@@ -206,6 +265,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 settings_path=AUDIO_BRANDING_SETTINGS_FILE,
             )
             with open(audio_path, "rb") as f:
+                if not current(route):
+                    return
                 await update.message.reply_audio(
                     audio=f,
                     title=title,
@@ -217,6 +278,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         video_path = VIDEO_DIR / safe_video
         if safe_video and video_path.is_file():
             with open(video_path, "rb") as vf:
+                if not current(route):
+                    return
                 await update.message.reply_video(
                     video=vf,
                     supports_streaming=True,
@@ -231,10 +294,16 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def handle_call(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Voice/video note treated as call."""
+    route = _conversation_route(update)
+    if route is None or not current(route):
+        return
     chat_id = update.effective_chat.id
+    if not _claim_test_event(route, chat_id, update.message):
+        return
+    states = _states_for_route(route)
     logging.info("BotFather voice/video interaction received")
 
-    state = user_state.get(chat_id)
+    state = states.get(chat_id)
     now = time.time()
     if state is None or is_expired(state):
         load_messages_fresh()
@@ -253,8 +322,9 @@ async def handle_call(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not _claim_message(state, update.message):
             return
         apply_message_language_evidence(state, update.message)
-        user_state[chat_id] = state
-        _prune_user_state(chat_id)
+        states[chat_id] = state
+        if route.scope == "prod":
+            _prune_user_state(chat_id)
     else:
         if not _claim_message(state, update.message):
             logging.info("BotFather duplicate interaction ignored")
@@ -271,6 +341,8 @@ async def handle_call(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if msg_text:
         try:
+            if not current(route):
+                return
             await update.message.reply_text(msg_text)
         except Exception:
             pass
@@ -285,6 +357,8 @@ async def handle_call(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             with open(audio_path, "rb") as f:
                 try:
+                    if not current(route):
+                        return
                     await update.message.reply_audio(
                         audio=f,
                         title=title,
@@ -299,6 +373,8 @@ async def handle_call(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if safe_video and video_path.is_file():
             with open(video_path, "rb") as vf:
                 try:
+                    if not current(route):
+                        return
                     await update.message.reply_video(
                         video=vf,
                         supports_streaming=True,
