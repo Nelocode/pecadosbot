@@ -35,6 +35,8 @@ def sender_functions():
         "asyncio": SimpleNamespace(**vars(asyncio)), "logging": logging, "Path": Path,
         "time": time, "uuid": uuid, "telegram_queue_wait_ms": telegram_queue_wait_ms,
         "TelegramVideoDeliveryUncertain": TelegramVideoDeliveryUncertain,
+        "ConversationPolicyChanged": type("ConversationPolicyChanged", (RuntimeError,), {}),
+        "_ensure_current_route": Mock(),
         "telegram_typing_activity": telegram_typing_activity,
         "types": types, "errors": errors, "telegram_identity_verified": True,
         # Scaled budgets keep the real upload-vs-RPC scheduling test fast.

@@ -13,7 +13,7 @@ import QRCode from 'qrcode';
 import { createWhatsAppCallHandler } from './wa_call_handler.mjs';
 import { createWhatsAppCallHealth } from './wa_call_health.mjs';
 import { PersistentInteractionState } from './interaction_state.mjs';
-import { createWhatsAppMessageHandler } from './wa_message_handler.mjs';
+import { createWhatsAppMessageHandler, createWhatsAppConversationEffects } from './wa_message_handler.mjs';
 import { KeyedSerialQueue } from './keyed_serial_queue.mjs';
 import { classifyWhatsAppDisconnect } from './wa_disconnect_policy.mjs';
 import { createWhatsAppVoiceNoteReader, createWhatsAppVideoReader } from './wa_audio_delivery.mjs';
@@ -25,6 +25,7 @@ import {
   readWhatsAppSafetyConfig,
   recordWhatsAppProviderSignal,
 } from './wa_delivery_safety.mjs';
+import { loadPolicy, current as conversationPolicyCurrent, statePath } from './conversation_test_policy.mjs';
 import { detectLanguageEvidence, reloadLanguageRules } from './language_detection.mjs';
 import { resolveWhatsAppInstancePaths } from './wa_instance_paths.mjs';
 
@@ -69,6 +70,31 @@ const interactionState = LINK_ONLY ? null : new PersistentInteractionState({
   defaultLanguage: DEFAULT_LANGUAGE,
   logger: console,
 });
+const conversationPolicyFile = path.join(DATA_DIR, 'conversation_test_policy.json');
+let testInteractionState = null;
+let testInteractionRevision = null;
+function resolveConversation({ contactId, contactAliases }) {
+  return loadPolicy(conversationPolicyFile).route('whatsapp', [contactId, ...contactAliases]);
+}
+function conversationCurrent(conversation) {
+  return conversationPolicyCurrent(conversation);
+}
+const conversationEffects = createWhatsAppConversationEffects(conversationCurrent);
+function routeInteraction({ conversation, ...details }) {
+  if (!conversationCurrent(conversation)) throw new Error('conversation_policy_changed');
+  if (conversation.scope === 'test') {
+    if (testInteractionRevision !== conversation.revision) {
+      testInteractionState = new PersistentInteractionState({
+        filePath: statePath(INTERACTION_STATE_FILE, conversation),
+        defaultLanguage: DEFAULT_LANGUAGE,
+        logger: console,
+      });
+      testInteractionRevision = conversation.revision;
+    }
+    return testInteractionState.register(details);
+  }
+  return interactionState.register(details);
+}
 // El reclamo global conserva el orden exacto de llegada antes de cualquier
 // resolución LID/PN. La entrega sigue aislada por contacto.
 const interactionClaimQueue = new KeyedSerialQueue();
@@ -296,9 +322,18 @@ async function startBot() {
   reconnectStabilityTimer = null;
   activeDeliverySafety?.cancelAll('socket_replaced');
   const deliverySafety = LINK_ONLY ? null : createWhatsAppDeliverySafety({
-    sendMessage: (jid, content) => sock.sendMessage(jid, content),
-    sendPresenceUpdate: (presence, jid) => sock.sendPresenceUpdate(presence, jid),
-    readMessages: keys => sock.readMessages(keys),
+    sendMessage: (jid, content) => {
+      conversationEffects.assertCurrent();
+      return sock.sendMessage(jid, content);
+    },
+    sendPresenceUpdate: (presence, jid) => {
+      conversationEffects.assertCurrent();
+      return sock.sendPresenceUpdate(presence, jid);
+    },
+    readMessages: keys => {
+      conversationEffects.assertCurrent();
+      return sock.readMessages(keys);
+    },
     health: safetyHealth,
     timing: deliveryTiming,
     config: safetyConfig,
@@ -333,12 +368,18 @@ async function startBot() {
 
     // Register immediately: call events are not buffered by Baileys.
     const handleCallBatch = createWhatsAppCallHandler({
-      rejectCall: (callId, callFrom) => sock.rejectCall(callId, callFrom),
-      sendMessage: (jid, content, metadata) => deliverySafety.send(jid, content, metadata),
+      rejectCall: (callId, callFrom, conversation) => conversationEffects.run(
+        conversation, () => sock.rejectCall(callId, callFrom),
+      ),
+      sendMessage: (jid, content, metadata, conversation) => conversationEffects.run(
+        conversation, () => deliverySafety.send(jid, content, metadata),
+      ),
+      resolveConversation,
+      conversationCurrent,
       deliveryAllowed: () => deliverySafety.canDeliver(),
       getCallMessage,
       getResponseMessage,
-      routeInteraction: details => interactionState.register(details),
+      routeInteraction,
       resolveContactId: async (jid) => {
         if (!jid.endsWith('@lid') && !jid.endsWith('@hosted.lid')) return jid;
         return sock.signalRepository?.lidMapping?.getPNForLID
@@ -464,10 +505,16 @@ async function startBot() {
     // Un único manejador cuenta texto y cualquier multimedia en el mismo estado
     // que las llamadas. Los eventos de sincronización y control se descartan.
     const handleMessageBatch = createWhatsAppMessageHandler({
-      sendMessage: (jid, content, metadata) => deliverySafety.send(jid, content, metadata),
-      markRead: messageKey => deliverySafety.markRead(messageKey),
+      sendMessage: (jid, content, metadata, conversation) => conversationEffects.run(
+        conversation, () => deliverySafety.send(jid, content, metadata),
+      ),
+      markRead: (messageKey, conversation) => conversationEffects.run(
+        conversation, () => deliverySafety.markRead(messageKey),
+      ),
+      resolveConversation,
+      conversationCurrent,
       deliveryAllowed: () => deliverySafety.canDeliver(),
-      routeInteraction: details => interactionState.register(details),
+      routeInteraction,
       getResponseMessage,
       readAudio,
       readVideo,

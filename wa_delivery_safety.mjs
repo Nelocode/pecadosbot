@@ -527,7 +527,9 @@ export function createWhatsAppDeliverySafety({
           }
           throw error;
         }
-        registerFailure(error);
+        // A local policy cancellation did not reach WhatsApp. It must not
+        // open the provider circuit or count as a delivery failure.
+        if (!(error instanceof WhatsAppDeliveryBlockedError)) registerFailure(error);
         throw error;
       }
     } finally {

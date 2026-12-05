@@ -2,6 +2,7 @@
 import ast
 import asyncio
 from datetime import datetime, timedelta, timezone
+from contextvars import ContextVar
 import logging
 from pathlib import Path
 import tempfile
@@ -44,8 +45,14 @@ def worker_functions():
         "AUTHORIZED_MARKER_FILE": Mock(), "HEALTH_FILE": Mock(),
         "write_authorized_marker": Mock(), "write_identity": Mock(), "write_health": Mock(),
         "update_interaction_health": Mock(), "TELEGRAM_SEND_RETRIES": 1,
+        "_active_route": ContextVar("test_telegram_route", default=None),
+        "_conversation_route": lambda _chat_id: SimpleNamespace(scope="prod", revision="fixture"),
+        "current": lambda _route: True,
+        "_ensure_current_route": Mock(),
+        "ConversationPolicyChanged": type("ConversationPolicyChanged", (RuntimeError,), {}),
     }
     namespace["asyncio"].sleep = AsyncMock()
+    namespace["_dispatcher_for_route"] = lambda _route: namespace["telegram_dispatcher"]
     exec(compile(module, str(source), "exec"), namespace)
     return namespace
 

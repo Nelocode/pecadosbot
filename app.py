@@ -47,6 +47,11 @@ from operator_admin_recovery import (
     valid_configured_operator_key,
 )
 from telegram_audio_branding import resolve_audio_branding, save_audio_branding_settings
+from conversation_test_policy import (
+    load_policy as load_conversation_test_policy,
+    build_policy as build_conversation_test_policy,
+    save_policy as save_conversation_test_policy,
+)
 from test_mode import (
     load_test_mode,
     normalize_whatsapp_phone,
@@ -91,6 +96,7 @@ TG_AUDIO_BRANDING_SETTINGS_FILE = DATA_DIR / "telegram_audio_branding.json"
 TG_INTERACTION_STATE_FILE = DATA_DIR / "tg_interaction_state.json"
 WA_INTERACTION_STATE_FILE = DATA_DIR / "wa_interaction_state.json"
 TEST_MODE_FILE = DATA_DIR / "test_mode.json"
+CONVERSATION_TEST_POLICY_FILE = DATA_DIR / "conversation_test_policy.json"
 TEST_MODE_BACKUP_DIR = DATA_DIR / "test_mode_backups"
 WA_SWITCH_TIMEOUT_SECONDS = 180
 PANEL_ADMIN_RECOVERY_KEY_ENV = "PANEL_ADMIN_RECOVERY_KEY"
@@ -437,64 +443,55 @@ label { color: #c8c8e0 !important; font-weight: 500; }
   <!-- Test mode -->
   <div id="test-mode-card" class="card">
     <div class="card-header d-flex justify-content-between align-items-center">
-      <span>🧪 Modo de prueba de conversaciones</span>
+      <span>Modo de prueba de conversaciones</span>
       <span id="test-mode-badge" class="badge bg-secondary">Desactivado</span>
     </div>
     <div class="card-body">
-      <p class="small text-muted mb-2">
-        Permite que el mismo celular vuelva a recibir Paso 1 y pruebe otro idioma o escenario.
-        Puedes reiniciar la conversación más reciente o preparar un cliente específico de
-        WhatsApp sin desvincular ningún canal. El número no se guarda en texto legible ni se devuelve.
-      </p>
-      <p class="small text-warning mb-2">
-        Úsalo sin tráfico real simultáneo: “más reciente” se determina por la última interacción.
-      </p>
-      <p id="test-mode-summary" class="small mb-3">Verifica este navegador para consultar el estado.</p>
-      <div class="mb-3">
-        <div class="d-flex align-items-center gap-2">
-          <label for="test-mode-language" class="small mb-0">Idioma inicial al volver a Paso 1:</label>
-          <select id="test-mode-language" class="form-select form-select-sm" style="max-width:220px;">
-            <option value="auto">Detectar por el próximo texto</option>
-            <option value="es">Español</option>
-            <option value="en">English</option>
-            <option value="fr">Français</option>
-            <option value="it">Italiano</option>
-          </select>
-        </div>
-        <div class="small text-muted mt-1">
-          Una evidencia clara del cliente puede corregir este idioma; no funciona como un bloqueo permanente.
-        </div>
+      <p class="small">WhatsApp, Telegram User Bot y BotFather usan un historial de prueba separado
+        sólo para los destinatarios privados indicados. <strong>El tráfico real de los demás contactos continúa.</strong>
+        Se usan las cuentas ya vinculadas y se envían respuestas reales a los destinatarios de prueba.</p>
+      <p class="small text-muted">Guardar o reiniciar comienza un ensayo nuevo desde Paso 1 con detección de idioma.
+        Los historiales reales y las cuentas vinculadas se conservan. Al desactivar, los contactos de prueba
+        vuelven a su historial real anterior. Esto no vincula Telegram ni inicia servicios.</p>
+      <p id="test-mode-summary" class="small">Cargando estado.</p>
+      <div id="test-mode-shared-content-warning" class="alert alert-warning" role="note">
+        <strong>Textos, audios y vídeos compartidos con producción.</strong>
+        Editarlos en este panel cambia también las respuestas reales, incluso con el modo prueba activo.
+        El ensayo separa el historial, no el contenido. Para no afectar producción, prueba el flujo con el contenido actual.
       </div>
+      <p class="small">Nueva selección: marca los transportes que quieres probar e introduce sus destinatarios.
+        Al guardar se reemplaza toda la selección anterior; no hace falta enviar estos datos por chat.</p>
+      <div class="form-check mb-1">
+        <input id="test-mode-use-whatsapp" type="checkbox" class="form-check-input test-transport-input"
+          onchange="syncTestRecipientInputs()" disabled>
+        <label for="test-mode-use-whatsapp" class="form-check-label">Probar WhatsApp</label>
+      </div>
+      <label for="test-mode-whatsapp-numbers" class="form-label">WhatsApp: números cliente con + y código de país</label>
+      <textarea id="test-mode-whatsapp-numbers" class="form-control mb-2 test-recipient-input" rows="2"
+        autocomplete="off" spellcheck="false" maxlength="1200" disabled></textarea>
+      <div class="form-check mb-1">
+        <input id="test-mode-use-telegram-user" type="checkbox" class="form-check-input test-transport-input"
+          onchange="syncTestRecipientInputs()" disabled>
+        <label for="test-mode-use-telegram-user" class="form-check-label">Probar Telegram User Bot</label>
+      </div>
+      <label for="test-mode-telegram-user-ids" class="form-label">Telegram User Bot: ID numérico del chat privado de prueba</label>
+      <textarea id="test-mode-telegram-user-ids" class="form-control mb-2 test-recipient-input" rows="2"
+        autocomplete="off" spellcheck="false" maxlength="1200" disabled></textarea>
+      <div class="form-check mb-1">
+        <input id="test-mode-use-telegram-bot" type="checkbox" class="form-check-input test-transport-input"
+          onchange="syncTestRecipientInputs()" disabled>
+        <label for="test-mode-use-telegram-bot" class="form-check-label">Probar BotFather</label>
+      </div>
+      <label for="test-mode-telegram-bot-ids" class="form-label">BotFather: ID numérico del chat privado de prueba</label>
+      <textarea id="test-mode-telegram-bot-ids" class="form-control mb-2 test-recipient-input" rows="2"
+        autocomplete="off" spellcheck="false" maxlength="1200" disabled></textarea>
+      <p class="small text-muted">Un destinatario por línea, máximo 20 por canal. Telegram requiere un ID positivo
+        verificado del chat: no es el api_id, un teléfono ni un @usuario. No introduzcas tokens ni claves.
+        Los campos vacíos eliminan la selección de ese canal al guardar; los valores guardados no se muestran.</p>
       <div class="d-flex flex-wrap gap-2">
-        <button id="test-mode-toggle" class="btn btn-sm btn-outline-light" onclick="toggleTestMode()" disabled>
-          Activar modo de prueba
-        </button>
-        <button class="btn btn-sm btn-primary test-reset-button" onclick="resetTestConversation('telegram')" disabled>
-          Reiniciar última del Telegram User Bot
-        </button>
-        <button class="btn btn-sm btn-primary test-reset-button" onclick="resetTestConversation('whatsapp')" disabled>
-          Reiniciar última de WhatsApp
-        </button>
-        <button class="btn btn-sm btn-danger test-reset-button" onclick="resetTestConversation('both')" disabled>
-          Reiniciar ambas
-        </button>
-      </div>
-      <div class="border-top mt-3 pt-3">
-        <label for="test-mode-whatsapp-number" class="small mb-1">
-          Número del cliente de prueba en WhatsApp
-        </label>
-        <div class="d-flex flex-wrap gap-2">
-          <input id="test-mode-whatsapp-number" type="tel" inputmode="tel" maxlength="32"
-                 autocomplete="off" spellcheck="false" class="form-control form-control-sm test-number-control"
-                 style="max-width:260px;" placeholder="Ej. +573001234567" disabled>
-          <button class="btn btn-sm btn-primary test-reset-button"
-                  onclick="resetTestConversation('whatsapp', 'number')" disabled>
-            Preparar este número
-          </button>
-        </div>
-        <div class="form-text">
-          Escríbelo con código de país. Si aún no ha conversado, quedará preparado para recibir Paso 1.
-        </div>
+        <button id="test-mode-save" class="btn btn-sm btn-primary" onclick="saveTestRecipients()" disabled>Guardar selección e iniciar ensayo</button>
+        <button id="test-mode-toggle" class="btn btn-sm btn-outline-light" onclick="toggleTestMode()" disabled>Activar selección guardada</button>
+        <button id="test-mode-reset" class="btn btn-sm btn-primary" onclick="resetTestConversation()" disabled>Reiniciar sólo el ensayo</button>
       </div>
       <div id="test-mode-status" class="small text-muted mt-2"></div>
     </div>
@@ -2554,127 +2551,133 @@ async function cancelWaSwitch() {
 }
 
 function renderTestModeState(data) {
+  testModeState = data;
+  const enabled = Boolean(data && data.enabled);
   const canManage = Boolean(data && data.can_manage);
-  const enabled = canManage && Boolean(data.enabled);
-  testModeState = canManage ? data : null;
+  const valid = Boolean(data && data.valid);
   const badge = document.getElementById("test-mode-badge");
-  const toggle = document.getElementById("test-mode-toggle");
-  const summary = document.getElementById("test-mode-summary");
-  badge.className = enabled ? "badge bg-success" : "badge bg-secondary";
-  badge.textContent = canManage ? (enabled ? "Activado" : "Desactivado") : "Restringido";
-  toggle.disabled = !canManage;
-  toggle.textContent = enabled ? "Desactivar modo de prueba" : "Activar modo de prueba";
-  document.querySelectorAll(".test-reset-button").forEach(button => {
-    button.disabled = !canManage || !enabled;
-  });
-  document.querySelectorAll(".test-number-control").forEach(control => {
-    control.disabled = !canManage || !enabled;
-  });
-  if (!canManage) {
-    summary.textContent = "Usa la clave administrativa del operador para consultar y administrar las pruebas.";
-    return;
+  const counts = data.counts || {};
+  badge.className = !canManage ? "badge bg-secondary" : valid ? (enabled ? "badge bg-success" : "badge bg-secondary") : "badge bg-danger";
+  badge.textContent = !canManage ? "Acceso requerido" : valid ? (enabled ? "Ensayo activo" : "Desactivado") : "Configuración inválida";
+  document.getElementById("test-mode-save").disabled = !canManage;
+  document.getElementById("test-mode-toggle").disabled = !canManage || !valid;
+  document.getElementById("test-mode-toggle").textContent = enabled ? "Desactivar ensayo" : "Activar selección guardada";
+  document.getElementById("test-mode-reset").disabled = !canManage || !valid || !enabled;
+  syncTestRecipientInputs();
+  document.getElementById("test-mode-summary").textContent = !canManage
+    ? "Accede como administrador para configurar destinatarios de prueba."
+    : !valid ? "Configuración ilegible: los canales bloquean las interacciones. Guarda una selección válida para recuperarlos."
+    : `Selección guardada: WhatsApp ${counts.whatsapp || 0}; Telegram User Bot ${counts.telegram_user || 0}; BotFather ${counts.telegram_bot || 0}.`;
+}
+
+function syncTestRecipientInputs() {
+  const canManage = Boolean(testModeState && testModeState.can_manage);
+  const fields = [
+    ["whatsapp", "whatsapp-numbers"],
+    ["telegram-user", "telegram-user-ids"],
+    ["telegram-bot", "telegram-bot-ids"],
+  ];
+  for (const [transport, field] of fields) {
+    const checkbox = document.getElementById("test-mode-use-" + transport);
+    checkbox.disabled = !canManage;
+    document.getElementById("test-mode-" + field).disabled = !canManage || !checkbox.checked;
   }
-  summary.textContent =
-    "Selecciona la conversación más reciente o indica un cliente de WhatsApp. " +
-    "El panel no publica cuántas conversaciones están guardadas.";
 }
 
 async function loadTestMode() {
   try {
     const response = await fetch("/api/test_mode", {cache: "no-store"});
     const data = await response.json();
-    if (response.ok && data.ok) renderTestModeState(data);
-    else if (response.status === 403) renderTestModeState({ok: false, can_manage: false});
+    renderTestModeState(data);
     return data;
-  } catch(error) {
-    document.getElementById("test-mode-status").textContent =
-      "No fue posible consultar el modo de prueba.";
+  } catch (error) {
+    document.getElementById("test-mode-status").textContent = "No fue posible consultar el modo de prueba.";
     return null;
   }
 }
 
-async function toggleTestMode() {
-  if (!requirePanelAdmin()) return;
-  const enabled = !(testModeState && testModeState.enabled);
-  const action = enabled ? "activar" : "desactivar";
-  if (!confirm(`¿Quieres ${action} el modo de prueba?`)) return;
-  const toggle = document.getElementById("test-mode-toggle");
-  toggle.disabled = true;
+async function postTestMode(endpoint, payload) {
   try {
-    const response = await fetch("/api/test_mode", {
-      method: "POST",
-      headers: channelHeaders(),
-      body: JSON.stringify({enabled})
+    const response = await fetch(endpoint, {
+      method: "POST", headers: channelHeaders(), body: JSON.stringify(payload),
     });
     const data = await response.json();
-    if (!response.ok || !data.ok) throw new Error(data.error || "No fue posible cambiar el modo");
+    if (!response.ok || !data.ok) throw new Error(data.error || "No fue posible guardar el ensayo");
     renderTestModeState(data);
-    toast(enabled ? "Modo de prueba activado" : "Modo de prueba desactivado", "success");
-  } catch(error) {
-    toast(error.message, "error");
+    document.getElementById("test-mode-status").textContent = data.enabled
+      ? "Ensayo nuevo listo. Envía una interacción desde los destinatarios indicados cuando los canales estén vinculados."
+      : "Ensayo desactivado. Se conserva el historial real anterior.";
+    return true;
+  } catch (error) {
+    document.getElementById("test-mode-status").textContent = error.message;
     await loadTestMode();
+    return false;
   }
 }
 
-async function resetTestConversation(channel, target="latest") {
-  if (!requirePanelAdmin()) return;
-  const specificNumber = target === "number";
-  const numberInput = document.getElementById("test-mode-whatsapp-number");
-  const whatsappNumber = specificNumber ? numberInput.value.trim() : "";
-  if (specificNumber && !whatsappNumber) {
-    toast("Introduce el número internacional del cliente de prueba", "error");
-    numberInput.focus();
+async function saveTestRecipients() {
+  const status = document.getElementById("test-mode-status");
+  if (!(testModeState && testModeState.can_manage)) {
+    status.textContent = "Accede como administrador para configurar destinatarios de prueba.";
     return;
   }
-  const channelLabel = channel === "both" ? "Telegram y WhatsApp" :
-    channel === "telegram" ? "Telegram" : "WhatsApp";
-  const language = document.getElementById("test-mode-language").value;
-  const languageLabel = language === "auto" ? "detección automática" : language.toUpperCase();
-  const targetLabel = specificNumber
-    ? "el cliente indicado de WhatsApp"
-    : `la conversación más reciente de ${channelLabel}`;
-  if (!confirm(
-    `Se preparará ${targetLabel}. ` +
-    `El próximo mensaje recibirá Paso 1 con ${languageLabel}. ¿Continuar?`
-  )) return;
-
-  document.querySelectorAll(".test-reset-button").forEach(button => button.disabled = true);
-  const status = document.getElementById("test-mode-status");
-  status.textContent = "Reiniciando el estado y recargando sólo los servicios que estaban activos…";
-  try {
-    const payload = {channel, language, target, confirm: true};
-    if (specificNumber) payload.whatsapp_number = whatsappNumber;
-    const response = await fetch("/api/test_mode/reset", {
-      method: "POST",
-      headers: channelHeaders(),
-      body: JSON.stringify(payload)
-    });
-    const data = await response.json();
-    if (!response.ok || !data.ok) throw new Error(data.error || "No fue posible reiniciar la conversación");
-    const resetChannels = Object.entries(data.results || {})
-      .filter(([, result]) => result.reset)
-      .map(([name]) => name === "telegram" ? "Telegram" : "WhatsApp");
-    status.textContent = resetChannels.length
-      ? (specificNumber
-        ? "Listo: el cliente de WhatsApp indicado comenzará desde Paso 1."
-        : `Listo: ${resetChannels.join(" y ")} comenzará desde Paso 1.`)
-      : "No había conversaciones guardadas para reiniciar.";
-    if (specificNumber) numberInput.value = "";
-    toast(status.textContent, "success");
-    await Promise.all([loadTestMode(), loadData(), loadChannelState(true)]);
-  } catch(error) {
-    status.textContent = error.message;
-    toast(error.message, "error");
-    await loadTestMode();
+  const fields = [
+    ["whatsapp", "whatsapp", "whatsapp-numbers", "WhatsApp"],
+    ["telegram_user", "telegram-user", "telegram-user-ids", "Telegram User Bot"],
+    ["telegram_bot", "telegram-bot", "telegram-bot-ids", "BotFather"],
+  ];
+  const targets = {whatsapp: [], telegram_user: [], telegram_bot: []};
+  let selected = 0;
+  for (const [channel, transport, field, label] of fields) {
+    if (!document.getElementById("test-mode-use-" + transport).checked) continue;
+    selected += 1;
+    const values = document.getElementById("test-mode-" + field).value
+      .split(/[,\n]+/).map(value => value.trim()).filter(Boolean);
+    if (!values.length || values.length > 20) {
+      status.textContent = `Indica entre 1 y 20 destinatarios para ${label}.`;
+      return;
+    }
+    const valid = channel === "whatsapp"
+      ? values.every(value => value.length <= 32 && /^\+[1-9][0-9 ().-]*$/.test(value)
+          && value.replace(/\D/g, "").length >= 7 && value.replace(/\D/g, "").length <= 15)
+      : values.every(value => /^[0-9]{1,16}$/.test(value)
+          && Number.isSafeInteger(Number(value)) && Number(value) > 0);
+    if (!valid) {
+      status.textContent = channel === "whatsapp"
+        ? "WhatsApp requiere números internacionales válidos con + y código de país."
+        : `${label} requiere IDs numéricos positivos de chats privados; no api_id, teléfonos ni @usuarios.`;
+      return;
+    }
+    targets[channel] = values;
+  }
+  if (!selected) {
+    status.textContent = "Selecciona al menos un transporte para el ensayo.";
+    return;
+  }
+  const payload = {enabled: true, confirm: true, targets};
+  if (!confirm("Se reemplazará la selección completa y comenzará un ensayo nuevo para esos contactos. Los demás siguen en producción. Textos, audios y vídeos siguen compartidos. ¿Continuar?")) return;
+  if (await postTestMode("/api/test_mode", payload)) {
+    document.querySelectorAll(".test-recipient-input").forEach(input => { input.value = ""; });
+    document.querySelectorAll(".test-transport-input").forEach(input => { input.checked = false; });
+    syncTestRecipientInputs();
   }
 }
 
-document.getElementById("admin-operator-key").addEventListener("keydown", event => {
-  if (event.key === "Enter") {
-    event.preventDefault();
-    recoverOperatorAdminAccess();
+async function toggleTestMode() {
+  if (!(testModeState && testModeState.can_manage)) return;
+  const enabled = !(testModeState && testModeState.enabled);
+  const message = enabled
+    ? "La selección guardada comenzará un ensayo nuevo. Los demás contactos siguen en producción. ¿Continuar?"
+    : "Los contactos de prueba volverán a su historial real anterior. ¿Continuar?";
+  if (confirm(message)) await postTestMode("/api/test_mode", {enabled, confirm: true});
+}
+
+async function resetTestConversation() {
+  if (!(testModeState && testModeState.can_manage)) return;
+  if (confirm("Se iniciará un ensayo nuevo para toda la selección guardada. El historial real se conserva. ¿Continuar?")) {
+    await postTestMode("/api/test_mode/reset", {scope: "test", confirm: true});
   }
-});
+}
 
 // Auto-refresh cada 10 segundos
 loadData();
@@ -5356,11 +5359,14 @@ def restart_wa_bot() -> int | None:
 
 
 def _test_mode_payload() -> dict:
+    policy = load_conversation_test_policy(CONVERSATION_TEST_POLICY_FILE)
     can_manage = _can_manage_channels()
     return {
         "ok": True,
-        "enabled": load_test_mode(TEST_MODE_FILE),
+        "enabled": policy.enabled,
+        "valid": policy.valid,
         "can_manage": can_manage,
+        "counts": {channel: (len(policy.targets[channel]) // 2 if channel == "whatsapp" else len(policy.targets[channel])) for channel in policy.targets} if can_manage else {},
     }
 
 
@@ -5397,197 +5403,71 @@ def _test_mode_switch_conflict(channels: list[str]) -> str | None:
 
 @app.route("/api/test_mode", methods=["GET", "POST"])
 def api_test_mode():
-    if request.method == "GET" and not _can_manage_channels():
-        response = jsonify({
-            "ok": False,
-            "can_manage": False,
-            "error_code": "admin_required",
-            "error": "Usa la clave administrativa del operador para consultar el modo de prueba.",
-        })
-        response.headers["Cache-Control"] = "no-store, private"
-        return response, 403
-
-    if request.method == "POST":
-        data = request.get_json(silent=True)
-        if not isinstance(data, dict) or not isinstance(data.get("enabled"), bool):
-            return jsonify({"ok": False, "error": "enabled debe ser true o false."}), 400
-        try:
-            with _test_mode_lock:
-                save_test_mode(TEST_MODE_FILE, data["enabled"])
-        except OSError:
-            return jsonify({
-                "ok": False,
-                "error_code": "test_mode_persist_failed",
-                "error": "No fue posible guardar el modo de prueba.",
-            }), 500
-
-    response = jsonify(_test_mode_payload())
-    response.headers["Cache-Control"] = "no-store, private"
-    return response
+    if request.method == "GET":
+        if not _can_manage_channels():
+            return jsonify({"ok": False, "can_manage": False, "error_code": "admin_required"}), 403
+        return jsonify(_test_mode_payload())
+    security_error = _channel_mutation_error()
+    if security_error:
+        return security_error
+    if request.content_length is not None and request.content_length > 8192:
+        return jsonify({"ok": False, "error": "La selección es demasiado grande."}), 413
+    data = request.get_json(silent=True)
+    if (not isinstance(data, dict) or not isinstance(data.get("enabled"), bool)
+            or data.get("confirm") is not True or set(data) - {"enabled", "confirm", "targets"}):
+        return jsonify({"ok": False, "error": "Indica enabled y confirma la selección de prueba."}), 400
+    try:
+        with _test_mode_lock:
+            previous = load_conversation_test_policy(CONVERSATION_TEST_POLICY_FILE)
+            generation = previous.generation + 1
+            if "targets" in data:
+                targets = data["targets"]
+                channels = {"whatsapp", "telegram_user", "telegram_bot"}
+                if (not isinstance(targets, dict) or set(targets) != channels
+                        or any(not isinstance(values, list) or len(values) > 20 for values in targets.values())):
+                    raise ValueError("invalid targets")
+                payload = build_conversation_test_policy(
+                    enabled=data["enabled"], generation=generation,
+                    whatsapp_numbers=targets["whatsapp"],
+                    telegram_user_ids=targets["telegram_user"],
+                    telegram_bot_ids=targets["telegram_bot"],
+                )
+            else:
+                if not previous.valid:
+                    return jsonify({"ok": False, "error": "Guarda una selección completa para reparar la configuración."}), 409
+                payload = {"version": 1, "enabled": data["enabled"], "generation": generation,
+                           "targets": {key: list(value) for key, value in previous.targets.items()}}
+            if payload["enabled"] and not any(payload["targets"].values()):
+                return jsonify({"ok": False, "error": "Indica al menos un destinatario privado de prueba."}), 400
+            save_conversation_test_policy(CONVERSATION_TEST_POLICY_FILE, payload)
+    except (ValueError, TypeError):
+        return jsonify({"ok": False, "error": "Revisa los números internacionales e IDs de chat privados; máximo 20 por canal."}), 400
+    except OSError:
+        return jsonify({"ok": False, "error": "No fue posible guardar la configuración de prueba."}), 500
+    return jsonify(_test_mode_payload())
 
 
 @app.route("/api/test_mode/reset", methods=["POST"])
 def api_test_mode_reset():
-    if not load_test_mode(TEST_MODE_FILE):
-        return jsonify({
-            "ok": False,
-            "error_code": "test_mode_disabled",
-            "error": "Activa primero el modo de prueba.",
-        }), 409
-
+    security_error = _channel_mutation_error()
+    if security_error:
+        return security_error
     data = request.get_json(silent=True)
-    if not isinstance(data, dict) or data.get("confirm") is not True:
-        return jsonify({"ok": False, "error": "Confirma explícitamente el reinicio."}), 400
-    selected = data.get("channel")
-    if selected not in {"telegram", "whatsapp", "both"}:
-        return jsonify({"ok": False, "error": "Canal de prueba inválido."}), 400
-    selected_language = data.get("language", "auto")
-    allowed_test_languages = {"auto", *BUILTIN_LANGUAGES, *load_messages_json().keys()}
-    if selected_language not in allowed_test_languages:
-        return jsonify({"ok": False, "error": "Idioma de prueba inválido."}), 400
-    target = data.get("target", "latest")
-    if target not in {"latest", "number"}:
-        return jsonify({"ok": False, "error": "Destino de prueba inválido."}), 400
-    whatsapp_number = None
-    if target == "number":
-        if selected != "whatsapp":
-            return jsonify({
-                "ok": False,
-                "error": "El número específico sólo puede prepararse en WhatsApp.",
-            }), 400
-        whatsapp_number = data.get("whatsapp_number")
-        if normalize_whatsapp_phone(whatsapp_number) is None:
-            return jsonify({
-                "ok": False,
-                "error_code": "invalid_whatsapp_number",
-                "error": "Introduce un número internacional válido.",
-            }), 400
-
-    preset_language = None if selected_language == "auto" else selected_language
-    channels = ["telegram", "whatsapp"] if selected == "both" else [selected]
-    state_paths = {
-        "telegram": TG_INTERACTION_STATE_FILE,
-        "whatsapp": WA_INTERACTION_STATE_FILE,
-    }
-    results = {}
-    restart_warnings = []
-    reset_error = None
-    rollback_complete = True
-    state_snapshots = None
-
-    # Account switches take the same locks, so they cannot begin in the middle
-    # of a reset and the reset cannot touch a candidate session.
-    with _test_mode_lock, _telegram_switch_lock, _wa_switch_lock, _wa_process_lock:
-        conflict = _test_mode_switch_conflict(channels)
-        if conflict:
-            return jsonify({
-                "ok": False,
-                "error_code": "account_switch_in_progress",
-                "error": conflict,
-            }), 409
-
-        telegram_was_running = False
-        whatsapp_was_running = False
-        if "telegram" in channels:
-            telegram_pid = _tracked_telegram_pid()
-            telegram_was_running = bool(
-                telegram_pid and _is_telegram_worker_pid(telegram_pid)
-            )
-            if telegram_was_running:
-                _stop_telegram_worker()
-        if "whatsapp" in channels:
-            whatsapp_pid_file = DATA_DIR / "wa_bot.pid"
-            whatsapp_was_running = _wa_process_running(whatsapp_pid_file)
-            if whatsapp_was_running:
-                _stop_wa_process(whatsapp_pid_file)
-
-        try:
-            state_snapshots = {
-                channel: (
-                    state_paths[channel].read_bytes()
-                    if state_paths[channel].exists() else None
-                )
-                for channel in channels
-            }
-            for channel in channels:
-                if channel == "whatsapp" and target == "number":
-                    result = reset_whatsapp_interaction_by_number(
-                        state_paths[channel],
-                        backup_dir=TEST_MODE_BACKUP_DIR,
-                        phone=whatsapp_number,
-                        language=preset_language,
-                    )
-                else:
-                    result = reset_latest_interaction(
-                        state_paths[channel],
-                        channel=channel,
-                        backup_dir=TEST_MODE_BACKUP_DIR,
-                        language=preset_language,
-                    )
-                channel_result = {
-                    "reset": result["reset"],
-                    "language": selected_language,
-                }
-                if target == "latest":
-                    channel_result["backup_created"] = bool(result["backup"])
-                    channel_result["remaining"] = result["remaining"]
-                results[channel] = channel_result
-        except OSError:
-            results = {}
-            if state_snapshots is None:
-                reset_error = "No fue posible preparar un respaldo del estado de prueba."
-            else:
-                reset_error = (
-                    "No fue posible guardar el estado de prueba. "
-                    "Se intentó restaurar el estado anterior de ambos canales."
-                )
-                for channel, content in state_snapshots.items():
-                    try:
-                        _restore_state_snapshot(state_paths[channel], content)
-                    except OSError:
-                        rollback_complete = False
-        finally:
-            if telegram_was_running:
-                try:
-                    started, message = restart_telegram_worker()
-                    if not started:
-                        restart_warnings.append(f"Telegram: {message}")
-                except Exception:
-                    restart_warnings.append("Telegram no pudo reiniciarse automáticamente.")
-            if whatsapp_was_running:
-                try:
-                    if not restart_wa_bot():
-                        restart_warnings.append("WhatsApp no pudo reiniciarse automáticamente.")
-                except Exception:
-                    restart_warnings.append("WhatsApp no pudo reiniciarse automáticamente.")
-
-    response = {
-        "ok": reset_error is None and not restart_warnings,
-        "results": results,
-        "restart_warnings": restart_warnings,
-        "rollback_complete": rollback_complete,
-        "state": _test_mode_payload(),
-    }
-    if reset_error:
-        response["error"] = (
-            reset_error
-            if rollback_complete
-            else (
-                "El reinicio falló y la restauración no pudo completarse. "
-                "Los respaldos se conservaron para recuperación manual."
-            )
-        )
-        api_response = jsonify(response)
-        api_response.headers["Cache-Control"] = "no-store, private"
-        return api_response, 500
-    if restart_warnings:
-        response["error"] = "El estado se reinició, pero un servicio requiere reinicio manual."
-        api_response = jsonify(response)
-        api_response.headers["Cache-Control"] = "no-store, private"
-        return api_response, 503
-    api_response = jsonify(response)
-    api_response.headers["Cache-Control"] = "no-store, private"
-    return api_response
+    if (not isinstance(data, dict) or data.get("confirm") is not True
+            or data.get("scope") != "test" or set(data) != {"scope", "confirm"}):
+        return jsonify({"ok": False, "error": "El reinicio sólo admite el ensayo aislado. Recarga el panel."}), 400
+    try:
+        with _test_mode_lock:
+            previous = load_conversation_test_policy(CONVERSATION_TEST_POLICY_FILE)
+            if not previous.valid or not previous.enabled:
+                return jsonify({"ok": False, "error_code": "test_mode_disabled", "error": "Configura y activa primero los destinatarios de prueba."}), 409
+            save_conversation_test_policy(CONVERSATION_TEST_POLICY_FILE, {
+                "version": 1, "enabled": True, "generation": previous.generation + 1,
+                "targets": {key: list(value) for key, value in previous.targets.items()},
+            })
+    except (OSError, ValueError):
+        return jsonify({"ok": False, "error": "No fue posible reiniciar el ensayo."}), 500
+    return jsonify(_test_mode_payload())
 
 
 def _wa_switch_token_digest(token: str) -> str:

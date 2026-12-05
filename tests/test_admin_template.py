@@ -93,21 +93,42 @@ class AdminTemplateTestCase(unittest.TestCase):
         self.assertIn("if (tgAudioBrandingDirty)", template)
         self.assertIn("headers: channelHeaders()", template)
 
-    def test_test_mode_can_reset_the_latest_conversation_per_channel(self):
+    def test_test_mode_identifies_opt_in_recipients_and_preserves_live_traffic(self):
         template = app_module.TEMPLATE
-        self.assertIn('id="test-mode-card"', template)
+        for control in (
+            "test-mode-card", "test-mode-whatsapp-numbers",
+            "test-mode-telegram-user-ids", "test-mode-telegram-bot-ids",
+        ):
+            self.assertIn(f'id="{control}"', template)
         self.assertIn('fetch("/api/test_mode"', template)
-        self.assertIn('fetch("/api/test_mode/reset"', template)
-        self.assertIn("resetTestConversation('telegram')", template)
-        self.assertIn("resetTestConversation('whatsapp')", template)
-        self.assertIn("resetTestConversation('both')", template)
-        self.assertIn('id="test-mode-language"', template)
-        self.assertIn('id="test-mode-whatsapp-number"', template)
-        self.assertIn("resetTestConversation('whatsapp', 'number')", template)
-        self.assertIn('const payload = {channel, language, target, confirm: true};', template)
-        self.assertIn("payload.whatsapp_number = whatsappNumber", template)
+        self.assertIn('postTestMode("/api/test_mode/reset"', template)
+        for handler in ("saveTestRecipients", "toggleTestMode", "resetTestConversation"):
+            self.assertRegex(template, rf"function\s+{handler}\s*\(")
+        self.assertIn('scope: "test"', template)
+        self.assertIn("confirm: true", template)
+        self.assertIn("headers: channelHeaders()", template)
+        self.assertIn("autocomplete=\"off\"", template)
+        self.assertRegex(template.lower(), r"tráfico real|producción")
+        self.assertNotIn("resetSpecificWhatsAppConversation", template)
+        self.assertNotIn("resetTestConversation('both')", template)
+        self.assertNotIn("localStorage", template)
         self.assertNotIn("conversation_count", template)
-        self.assertIn("Úsalo sin tráfico real simultáneo", template)
+        for control in (
+            "test-mode-use-whatsapp", "test-mode-use-telegram-user", "test-mode-use-telegram-bot",
+        ):
+            checkbox = re.search(rf'<input\b(?P<attrs>[^>]*id="{control}"[^>]*)>', template)
+            self.assertIsNotNone(checkbox)
+            self.assertIn('type="checkbox"', checkbox.group("attrs"))
+            self.assertIn('onchange="syncTestRecipientInputs()"', checkbox.group("attrs"))
+        warning = re.search(
+            r'<(?P<tag>div|p|small)\b(?P<attrs>[^>]*id="test-mode-shared-content-warning"[^>]*)>(?P<body>.*?)</(?P=tag)>',
+            template, re.DOTALL,
+        )
+        self.assertIsNotNone(warning)
+        self.assertNotRegex(warning.group("attrs"), r"hidden|display\s*:\s*none")
+        warning_text = re.sub(r"<[^>]+>", "", warning.group("body")).lower()
+        for term in ("textos", "audios", "producción", "contenido actual"):
+            self.assertIn(term, warning_text)
 
     def test_whatsapp_state_refresh_and_recovery_are_actionable(self):
         template = app_module.TEMPLATE
@@ -459,6 +480,50 @@ class AdminTemplateTestCase(unittest.TestCase):
                 saved_after = json.loads(messages_file.read_text(encoding="utf-8"))
                 self.assertNotIn("pt", saved_after)
             language_detection.reload_language_rules()
+
+
+
+@unittest.skipUnless(shutil.which("node"), "Node.js no está disponible")
+class TestModeUIBehaviorTests(unittest.TestCase):
+    def run_scenario(self, scenario):
+        start = app_module.TEMPLATE.index("function renderTestModeState(")
+        end = app_module.TEMPLATE.index("// Auto-refresh", start)
+        harness = Path(__file__).with_name("test_mode_ui_harness.cjs")
+        result = subprocess.run(
+            [shutil.which("node"), str(harness)],
+            input=json.dumps({
+                "source": app_module.TEMPLATE[start:end],
+                "html": app_module.TEMPLATE,
+                "scenario": scenario,
+            }),
+            capture_output=True, text=True, encoding="utf-8", timeout=15,
+        )
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual({"ok": True, "scenario": scenario}, json.loads(result.stdout))
+
+    def test_inputs_require_admin_and_selected_transport(self):
+        self.run_scenario("inputs_follow_admin_and_selection")
+
+    def test_empty_selection_or_missing_recipient_never_fetches(self):
+        self.run_scenario("empty_and_missing_selection_never_fetch")
+
+    def test_invalid_formats_and_ranges_never_fetch(self):
+        self.run_scenario("invalid_formats_and_ranges_never_fetch")
+
+    def test_twenty_recipient_limit_is_independent_per_transport(self):
+        self.run_scenario("twenty_recipient_limit_is_per_channel")
+
+    def test_unselected_transports_are_excluded_from_payload(self):
+        self.run_scenario("unselected_channel_is_excluded")
+
+    def test_mixed_payload_uses_csrf_and_success_clears_fields(self):
+        self.run_scenario("mixed_payload_and_success_clear_fields")
+
+    def test_cancel_or_failed_save_preserves_operator_input(self):
+        self.run_scenario("cancel_or_failed_save_keeps_fields")
+
+    def test_unauthorized_status_prevents_mutating_fetch(self):
+        self.run_scenario("unauthorized_state_blocks_save")
 
 
 if __name__ == "__main__":

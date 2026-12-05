@@ -258,6 +258,11 @@ process.stdout.write(JSON.stringify({ first, second }));
 
 class TestModeRoutesTests(unittest.TestCase):
     CSRF = "t" * 48
+    TARGETS = {
+        "whatsapp": ["+573001234567"],
+        "telegram_user": ["451"],
+        "telegram_bot": ["452"],
+    }
 
     def setUp(self):
         self.operator_key = install_operator_key(self)
@@ -266,311 +271,286 @@ class TestModeRoutesTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.data_dir = Path(self.temporary.name) / "data"
+        self.data_dir.mkdir()
+        self.policy_path = self.data_dir / "conversation_test_policy.json"
         replacements = {
             "DATA_DIR": self.data_dir,
             "TG_INTERACTION_STATE_FILE": self.data_dir / "tg_interaction_state.json",
             "WA_INTERACTION_STATE_FILE": self.data_dir / "wa_interaction_state.json",
-            "TEST_MODE_FILE": self.data_dir / "test_mode.json",
-            "TEST_MODE_BACKUP_DIR": self.data_dir / "test_mode_backups",
+            "CONVERSATION_TEST_POLICY_FILE": self.policy_path,
         }
         for name, value in replacements.items():
             patcher = patch.object(app_module, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
+        self.worker_mocks = []
+        for name in (
+            "_stop_telegram_worker", "restart_telegram_worker",
+            "_stop_wa_process", "restart_wa_bot", "_wa_process_running",
+        ):
+            patcher = patch.object(app_module, name)
+            self.worker_mocks.append(patcher.start())
+            self.addCleanup(patcher.stop)
+        self.production = {}
+        for name in ("tg_interaction_state.json", "wa_interaction_state.json"):
+            path = self.data_dir / name
+            content = b'{ "contacts": {"production": {"phase": 2}}, "version": 2 }\n'
+            path.write_bytes(content)
+            self.production[path] = content
+
+    def tearDown(self):
+        for path, content in self.production.items():
+            self.assertEqual(content, path.read_bytes(), "production state was changed")
+        for worker in self.worker_mocks:
+            worker.assert_not_called()
 
     def authorize(self):
-        grant_operator_admin(
-            self.client,
-            self.operator_key,
-            csrf=self.CSRF,
-        )
+        grant_operator_admin(self.client, self.operator_key, csrf=self.CSRF)
 
     def headers(self):
         return {"X-Channel-CSRF": self.CSRF}
 
-    def seed_state(self, path: Path, version: int):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "version": version,
-            "contacts": {"tester-hash": {"phase": 2, "updated_at": 50}},
-        }
-        if version == 2:
-            payload["aliases"] = {"tester-phone-hash": "tester-hash"}
-        path.write_text(json.dumps(payload), encoding="utf-8")
+    def save(self, **changes):
+        payload = {"enabled": True, "confirm": True, "targets": self.TARGETS}
+        payload.update(changes)
+        return self.client.post("/api/test_mode", json=payload, headers=self.headers())
 
-    def test_state_and_enable_require_verified_browser_and_csrf(self):
-        anonymous_get = self.client.get("/api/test_mode")
-        self.assertEqual(403, anonymous_get.status_code)
-        self.assertEqual("admin_required", anonymous_get.get_json()["error_code"])
-        self.assertNotIn("telegram", anonymous_get.get_json())
+    def stored(self):
+        return json.loads(self.policy_path.read_text(encoding="utf-8"))
 
-        anonymous_post = self.client.post(
-            "/api/test_mode",
-            json={"enabled": True},
-            headers=self.headers(),
-        )
-        self.assertEqual(403, anonymous_post.status_code)
+    def assert_private_headers(self, response):
+        self.assertEqual("no-store, private", response.headers["Cache-Control"])
+        self.assertEqual("no-cache", response.headers["Pragma"])
+        self.assertEqual("no-referrer", response.headers["Referrer-Policy"])
 
+    def test_all_endpoints_require_admin_without_leaking_status(self):
+        responses = [
+            self.client.get("/api/test_mode"),
+            self.save(),
+            self.client.post("/api/test_mode/reset", json={"scope": "test", "confirm": True}, headers=self.headers()),
+        ]
+        for response in responses:
+            self.assertEqual(403, response.status_code)
+            self.assertNotIn("counts", response.get_json())
+            self.assert_private_headers(response)
+        self.assertFalse(self.policy_path.exists())
+
+    def test_both_mutations_require_csrf_and_explicit_confirmation(self):
         self.authorize()
-        missing_csrf = self.client.post("/api/test_mode", json={"enabled": True})
-        self.assertEqual(403, missing_csrf.status_code)
-        self.assertEqual("csrf_invalid", missing_csrf.get_json()["error_code"])
-
-        enabled = self.client.post(
-            "/api/test_mode",
-            json={"enabled": True},
-            headers=self.headers(),
-        )
-        self.assertEqual(200, enabled.status_code)
-        self.assertTrue(enabled.get_json()["enabled"])
-        self.assertNotIn("telegram", enabled.get_json())
-        self.assertNotIn("whatsapp", enabled.get_json())
-
-    def test_reset_is_blocked_until_test_mode_is_enabled(self):
-        self.authorize()
-        response = self.client.post(
-            "/api/test_mode/reset",
-            json={"channel": "both", "confirm": True},
-            headers=self.headers(),
-        )
-        self.assertEqual(409, response.status_code)
-        self.assertEqual("test_mode_disabled", response.get_json()["error_code"])
-
-    def test_specific_whatsapp_number_requires_admin_csrf_and_valid_input(self):
-        self.authorize()
-        self.client.post(
-            "/api/test_mode", json={"enabled": True}, headers=self.headers()
-        )
-        payload = {
-            "channel": "whatsapp",
-            "target": "number",
-            "whatsapp_number": "+573001234567",
-            "language": "en",
-            "confirm": True,
-        }
-        missing_csrf = self.client.post("/api/test_mode/reset", json=payload)
-        self.assertEqual(403, missing_csrf.status_code)
-
-        invalid = self.client.post(
-            "/api/test_mode/reset",
-            json={**payload, "whatsapp_number": "+57oops"},
-            headers=self.headers(),
-        )
-        self.assertEqual(400, invalid.status_code)
-        self.assertEqual("invalid_whatsapp_number", invalid.get_json()["error_code"])
-        self.assertEqual("no-store, private", invalid.headers["Cache-Control"])
-
-        wrong_channel = self.client.post(
-            "/api/test_mode/reset",
-            json={**payload, "channel": "telegram"},
-            headers=self.headers(),
-        )
-        self.assertEqual(400, wrong_channel.status_code)
-
-    def test_specific_whatsapp_existing_and_new_responses_are_non_enumerable(self):
-        self.authorize()
-        self.client.post(
-            "/api/test_mode", json={"enabled": True}, headers=self.headers()
-        )
-        self.seed_state(app_module.WA_INTERACTION_STATE_FILE, 2)
-
-        def reset(phone):
-            with (
-                patch.object(app_module, "_test_mode_switch_conflict", return_value=None),
-                patch.object(app_module, "_wa_process_running", return_value=False),
-            ):
-                return self.client.post(
-                    "/api/test_mode/reset",
-                    json={
-                        "channel": "whatsapp",
-                        "target": "number",
-                        "whatsapp_number": phone,
-                        "language": "en",
-                        "confirm": True,
-                    },
-                    headers=self.headers(),
-                )
-
-        first = reset("+573001234567")
-        second = reset("+573009876543")
-        self.assertEqual(200, first.status_code)
-        self.assertEqual(200, second.status_code)
-        first_result = first.get_json()["results"]["whatsapp"]
-        second_result = second.get_json()["results"]["whatsapp"]
-        self.assertEqual(first.get_json(), second.get_json())
-        self.assertEqual(first_result, second_result)
-        self.assertEqual({"reset", "language"}, set(first_result))
-        for response in (first, second):
-            body = response.get_data(as_text=True)
-            self.assertNotRegex(body, r"57300|@s\.whatsapp\.net|@hosted")
-            self.assertEqual("no-store, private", response.headers["Cache-Control"])
-
-    def test_enable_reports_persistence_failure_without_crashing(self):
-        self.authorize()
-        with patch.object(
-            app_module,
-            "save_test_mode",
-            side_effect=OSError("simulated write failure"),
+        for endpoint, payload in (
+            ("/api/test_mode", {"enabled": True, "targets": self.TARGETS}),
+            ("/api/test_mode/reset", {"scope": "test"}),
         ):
-            response = self.client.post(
-                "/api/test_mode",
-                json={"enabled": True},
-                headers=self.headers(),
-            )
+            missing_csrf = self.client.post(endpoint, json={**payload, "confirm": True})
+            self.assertEqual(403, missing_csrf.status_code)
+            self.assert_private_headers(missing_csrf)
+            for confirm in (None, False, "true", 1):
+                response = self.client.post(endpoint, json={**payload, "confirm": confirm}, headers=self.headers())
+                self.assertEqual(400, response.status_code)
+                self.assert_private_headers(response)
+        self.assertFalse(self.policy_path.exists())
 
-        self.assertEqual(500, response.status_code)
-        self.assertFalse(response.get_json()["ok"])
-        self.assertEqual(
-            "test_mode_persist_failed",
-            response.get_json()["error_code"],
-        )
-
-    def test_account_switch_conflict_prevents_reset_and_worker_stop(self):
+    def test_empty_or_invalid_recipients_and_non_boolean_enable_are_rejected(self):
         self.authorize()
-        self.client.post(
-            "/api/test_mode",
-            json={"enabled": True},
-            headers=self.headers(),
-        )
-        self.seed_state(app_module.TG_INTERACTION_STATE_FILE, 1)
-        with (
-            patch.object(
-                app_module,
-                "_test_mode_switch_conflict",
-                return_value="Termina primero el cambio de cuenta.",
-            ),
-            patch.object(app_module, "_stop_telegram_worker") as stop_telegram,
-        ):
-            response = self.client.post(
-                "/api/test_mode/reset",
-                json={"channel": "telegram", "confirm": True},
-                headers=self.headers(),
-            )
-        self.assertEqual(409, response.status_code)
-        self.assertEqual("account_switch_in_progress", response.get_json()["error_code"])
-        stop_telegram.assert_not_called()
+        invalid = [
+            {"enabled": "true"},
+            {"enabled": 1},
+            {"targets": {}},
+            {"targets": {**self.TARGETS, "whatsapp": ["573001234567"]}},
+            {"targets": {**self.TARGETS, "telegram_user": ["@someone"]}},
+            {"targets": {**self.TARGETS, "telegram_bot": ["-100123456789"]}},
+            {"targets": {**self.TARGETS, "telegram_user": [True]}},
+        ]
+        for changes in invalid:
+            with self.subTest(changes=changes):
+                response = self.save(**changes)
+                self.assertEqual(400, response.status_code)
+                self.assertFalse(self.policy_path.exists())
+        response = self.client.post("/api/test_mode", json={"enabled": True, "confirm": True}, headers=self.headers())
+        self.assertEqual(400, response.status_code)
 
-    def test_reset_both_keeps_backups_and_restarts_only_active_workers(self):
+    def test_save_reports_counts_without_raw_ids_or_fingerprints(self):
         self.authorize()
-        self.client.post(
-            "/api/test_mode",
-            json={"enabled": True},
-            headers=self.headers(),
-        )
-        self.seed_state(app_module.TG_INTERACTION_STATE_FILE, 1)
-        self.seed_state(app_module.WA_INTERACTION_STATE_FILE, 2)
+        saved = self.save()
+        self.assertEqual(200, saved.status_code)
+        for response in (saved, self.client.get("/api/test_mode")):
+            payload = response.get_json()
+            self.assertTrue(payload["ok"])
+            self.assertTrue(payload["valid"])
+            self.assertTrue(payload["enabled"])
+            self.assertTrue(payload["can_manage"])
+            self.assertEqual({"whatsapp": 1, "telegram_user": 1, "telegram_bot": 1}, payload["counts"])
+            self.assertNotRegex(response.get_data(as_text=True), r"573001234567|\b451\b|\b452\b|[0-9a-f]{64}")
+            self.assert_private_headers(response)
+        self.assertNotIn("573001234567", self.policy_path.read_text(encoding="utf-8"))
 
-        with (
-            patch.object(app_module, "_test_mode_switch_conflict", return_value=None),
-            patch.object(app_module, "_tracked_telegram_pid", return_value=101),
-            patch.object(app_module, "_is_telegram_worker_pid", return_value=True),
-            patch.object(app_module, "_stop_telegram_worker") as stop_telegram,
-            patch.object(app_module, "restart_telegram_worker", return_value=(True, "ok")) as restart_telegram,
-            patch.object(app_module, "_wa_process_running", return_value=True),
-            patch.object(app_module, "_stop_wa_process") as stop_whatsapp,
-            patch.object(app_module, "restart_wa_bot", return_value=202) as restart_whatsapp,
-        ):
-            response = self.client.post(
-                "/api/test_mode/reset",
-                json={"channel": "both", "language": "en", "confirm": True},
-                headers=self.headers(),
-            )
+    def test_toggle_without_targets_preserves_allowlist(self):
+        self.authorize()
+        self.assertEqual(200, self.save().status_code)
+        before = self.stored()
+        for enabled in (False, True):
+            response = self.client.post("/api/test_mode", json={"enabled": enabled, "confirm": True}, headers=self.headers())
+            self.assertEqual(200, response.status_code)
+            self.assertEqual(enabled, response.get_json()["enabled"])
+            self.assertEqual({"whatsapp": 1, "telegram_user": 1, "telegram_bot": 1}, response.get_json()["counts"])
+            after = self.stored()
+            self.assertGreater(after["generation"], before["generation"])
+            before = after
 
+    def test_explicit_recipients_replace_all_channels(self):
+        self.authorize()
+        self.assertEqual(200, self.save().status_code)
+        response = self.save(targets={"whatsapp": [], "telegram_user": [], "telegram_bot": ["453"]})
         self.assertEqual(200, response.status_code)
-        data = response.get_json()
-        self.assertTrue(data["ok"])
-        self.assertTrue(data["results"]["telegram"]["backup_created"])
-        self.assertTrue(data["results"]["whatsapp"]["backup_created"])
-        telegram_state = json.loads(app_module.TG_INTERACTION_STATE_FILE.read_text(encoding="utf-8"))
-        whatsapp_state = json.loads(app_module.WA_INTERACTION_STATE_FILE.read_text(encoding="utf-8"))
-        self.assertEqual(0, telegram_state["contacts"]["tester-hash"]["phase"])
-        self.assertEqual("en", telegram_state["contacts"]["tester-hash"]["language"])
-        self.assertEqual(0, whatsapp_state["contacts"]["tester-hash"]["phase"])
-        self.assertEqual("en", whatsapp_state["contacts"]["tester-hash"]["language"])
-        stop_telegram.assert_called_once()
-        restart_telegram.assert_called_once()
-        stop_whatsapp.assert_called_once_with(self.data_dir / "wa_bot.pid")
-        restart_whatsapp.assert_called_once()
+        self.assertEqual({"whatsapp": 0, "telegram_user": 0, "telegram_bot": 1}, response.get_json()["counts"])
 
-    def test_telegram_restart_exception_does_not_skip_whatsapp_restart(self):
+    def test_reset_rotates_only_test_generation_and_keeps_recipients(self):
         self.authorize()
-        self.client.post(
-            "/api/test_mode",
-            json={"enabled": True},
-            headers=self.headers(),
-        )
-        self.seed_state(app_module.TG_INTERACTION_STATE_FILE, 1)
-        self.seed_state(app_module.WA_INTERACTION_STATE_FILE, 2)
+        self.assertEqual(200, self.save().status_code)
+        before = self.stored()
+        response = self.client.post("/api/test_mode/reset", json={"scope": "test", "confirm": True}, headers=self.headers())
+        self.assertEqual(200, response.status_code)
+        after = self.stored()
+        self.assertGreater(after.pop("generation"), before.pop("generation"))
+        self.assertEqual(before, after)
+        self.assert_private_headers(response)
 
-        with (
-            patch.object(app_module, "_test_mode_switch_conflict", return_value=None),
-            patch.object(app_module, "_tracked_telegram_pid", return_value=101),
-            patch.object(app_module, "_is_telegram_worker_pid", return_value=True),
-            patch.object(app_module, "_stop_telegram_worker"),
-            patch.object(app_module, "restart_telegram_worker", side_effect=OSError("boom")),
-            patch.object(app_module, "_wa_process_running", return_value=True),
-            patch.object(app_module, "_stop_wa_process"),
-            patch.object(app_module, "restart_wa_bot", return_value=202) as restart_whatsapp,
-        ):
-            response = self.client.post(
-                "/api/test_mode/reset",
-                json={"channel": "both", "language": "auto", "confirm": True},
-                headers=self.headers(),
-            )
-
-        self.assertEqual(503, response.status_code)
-        self.assertFalse(response.get_json()["ok"])
-        self.assertIn(
-            "Telegram no pudo reiniciarse automáticamente.",
-            response.get_json()["restart_warnings"],
-        )
-        restart_whatsapp.assert_called_once()
-
-    def test_second_channel_failure_rolls_back_first_channel_atomically(self):
+    def test_reset_rejects_legacy_or_production_scope_payloads(self):
         self.authorize()
-        self.client.post(
-            "/api/test_mode",
-            json={"enabled": True},
-            headers=self.headers(),
-        )
-        self.seed_state(app_module.TG_INTERACTION_STATE_FILE, 1)
-        self.seed_state(app_module.WA_INTERACTION_STATE_FILE, 2)
-        telegram_before = app_module.TG_INTERACTION_STATE_FILE.read_bytes()
-        whatsapp_before = app_module.WA_INTERACTION_STATE_FILE.read_bytes()
-        real_reset = app_module.reset_latest_interaction
-
-        def fail_on_whatsapp(state_path, *, channel, backup_dir, language=None):
-            if channel == "whatsapp":
-                raise OSError("simulated second-channel failure")
-            return real_reset(
-                state_path,
-                channel=channel,
-                backup_dir=backup_dir,
-                language=language,
-            )
-
-        with (
-            patch.object(app_module, "_test_mode_switch_conflict", return_value=None),
-            patch.object(app_module, "_tracked_telegram_pid", return_value=None),
-            patch.object(app_module, "_wa_process_running", return_value=False),
-            patch.object(
-                app_module,
-                "reset_latest_interaction",
-                side_effect=fail_on_whatsapp,
-            ),
+        self.assertEqual(200, self.save().status_code)
+        original = self.policy_path.read_bytes()
+        for payload in (
+            {"channel": "both", "confirm": True},
+            {"scope": "production", "confirm": True},
+            {"scope": "test", "target": "latest", "confirm": True},
+            {"scope": "test", "language": "en", "confirm": True},
         ):
-            response = self.client.post(
-                "/api/test_mode/reset",
-                json={"channel": "both", "language": "fr", "confirm": True},
-                headers=self.headers(),
-            )
+            response = self.client.post("/api/test_mode/reset", json=payload, headers=self.headers())
+            self.assertEqual(400, response.status_code)
+            self.assertEqual(original, self.policy_path.read_bytes())
 
+    def test_corrupt_policy_is_visible_and_needs_explicit_recipients_to_repair(self):
+        self.authorize()
+        self.policy_path.write_text("{invalid", encoding="utf-8")
+        status = self.client.get("/api/test_mode")
+        self.assertEqual(200, status.status_code)
+        self.assertFalse(status.get_json()["valid"])
+        original = self.policy_path.read_bytes()
+        for endpoint, payload in (
+            ("/api/test_mode", {"enabled": False, "confirm": True}),
+            ("/api/test_mode/reset", {"scope": "test", "confirm": True}),
+        ):
+            response = self.client.post(endpoint, json=payload, headers=self.headers())
+            self.assertIn(response.status_code, (400, 409))
+            self.assertEqual(original, self.policy_path.read_bytes())
+        repaired = self.save()
+        self.assertEqual(200, repaired.status_code)
+        self.assertTrue(repaired.get_json()["valid"])
+
+    def test_legacy_enabled_file_does_not_opt_any_contact_into_test(self):
+        self.authorize()
+        (self.data_dir / "test_mode.json").write_text('{"enabled":true}', encoding="utf-8")
+        response = self.client.get("/api/test_mode")
+        self.assertEqual(200, response.status_code)
+        self.assertFalse(response.get_json()["enabled"])
+        self.assertEqual({"whatsapp": 0, "telegram_user": 0, "telegram_bot": 0}, response.get_json()["counts"])
+        self.assertFalse(self.policy_path.exists())
+
+    def test_persistence_error_is_reported_without_restart(self):
+        self.authorize()
+        parent_file = self.data_dir / "not-a-directory"
+        parent_file.write_text("sentinel", encoding="utf-8")
+        with patch.object(app_module, "CONVERSATION_TEST_POLICY_FILE", parent_file / "policy.json"):
+            response = self.save()
         self.assertEqual(500, response.status_code)
         self.assertFalse(response.get_json()["ok"])
-        self.assertTrue(response.get_json()["rollback_complete"])
-        self.assertEqual({}, response.get_json()["results"])
-        self.assertEqual(telegram_before, app_module.TG_INTERACTION_STATE_FILE.read_bytes())
-        self.assertEqual(whatsapp_before, app_module.WA_INTERACTION_STATE_FILE.read_bytes())
+        self.assert_private_headers(response)
+
+
+    def test_transport_selection_routes_same_telegram_id_independently(self):
+        from conversation_test_policy import load_policy
+
+        self.authorize()
+        for selected in ("telegram_user", "telegram_bot"):
+            with self.subTest(selected=selected):
+                targets = {key: [] for key in self.TARGETS}
+                targets[selected] = ["451"]
+                response = self.save(targets=targets)
+                self.assertEqual(200, response.status_code)
+                self.assertEqual({key: int(key == selected) for key in self.TARGETS}, response.get_json()["counts"])
+                policy = load_policy(self.policy_path)
+                for channel in ("telegram_user", "telegram_bot"):
+                    self.assertEqual("test" if channel == selected else "prod", policy.route(channel, 451).scope)
+                self.assertEqual("prod", policy.route("whatsapp", "573001234567@s.whatsapp.net").scope)
+
+    def test_twenty_recipients_per_transport_and_sixty_total_are_allowed(self):
+        self.authorize()
+        targets = {
+            "whatsapp": [f"+57300123{index:04d}" for index in range(20)],
+            "telegram_user": [str(index + 100) for index in range(20)],
+            "telegram_bot": [str(index + 100) for index in range(20)],
+        }
+        response = self.save(targets=targets)
+        self.assertEqual(200, response.status_code)
+        self.assertEqual({key: 20 for key in targets}, response.get_json()["counts"])
+        original = self.policy_path.read_bytes()
+        for channel in targets:
+            too_many = {key: list(value) for key, value in targets.items()}
+            too_many[channel].append(too_many[channel][0])
+            with self.subTest(channel=channel):
+                response = self.save(targets=too_many)
+                self.assertEqual(400, response.status_code)
+                self.assertEqual(original, self.policy_path.read_bytes())
+
+    def test_telegram_private_id_boundaries_accept_safe_integer_or_decimal(self):
+        self.authorize()
+        for channel in ("telegram_user", "telegram_bot"):
+            for values in ([1, 9007199254740991], ["1", "9007199254740991"]):
+                targets = {key: [] for key in self.TARGETS}
+                targets[channel] = values
+                with self.subTest(channel=channel, values=values):
+                    response = self.save(targets=targets)
+                    self.assertEqual(200, response.status_code)
+                    self.assertEqual(2, response.get_json()["counts"][channel])
+            original = self.policy_path.read_bytes()
+            for value in (0, "0", 9007199254740992, "9007199254740992", 1.5, "1.5", "1e3", True):
+                targets = {key: [] for key in self.TARGETS}
+                targets[channel] = [value]
+                with self.subTest(channel=channel, value=value):
+                    self.assertEqual(400, self.save(targets=targets).status_code)
+                    self.assertEqual(original, self.policy_path.read_bytes())
+
+    def test_target_shape_must_have_exact_channels_and_array_values(self):
+        self.authorize()
+        self.assertEqual(200, self.save().status_code)
+        original = self.policy_path.read_bytes()
+        invalid = [
+            {"telegram_user": ["451"], "telegram_bot": []},
+            {**self.TARGETS, "telegram": ["451"]},
+        ]
+        for channel in self.TARGETS:
+            invalid.extend({**self.TARGETS, channel: value} for value in (None, "451", {"id": "451"}))
+        for targets in invalid:
+            with self.subTest(targets=targets):
+                self.assertEqual(400, self.save(targets=targets).status_code)
+                self.assertEqual(original, self.policy_path.read_bytes())
+
+    def test_whatsapp_normalization_boundaries_and_deduplication_in_new_api(self):
+        self.authorize()
+        targets = {"whatsapp": ["+1234567", "+123456789012345"], "telegram_user": [], "telegram_bot": []}
+        response = self.save(targets=targets)
+        self.assertEqual(200, response.status_code)
+        self.assertEqual(2, response.get_json()["counts"]["whatsapp"])
+        targets["whatsapp"] = ["+57 300-123-4567", "+573001234567"]
+        response = self.save(targets=targets)
+        self.assertEqual(200, response.status_code)
+        self.assertEqual(1, response.get_json()["counts"]["whatsapp"])
+        original = self.policy_path.read_bytes()
+        for phone in ("+123456", "+1234567890123456", "+01234567"):
+            targets["whatsapp"] = [phone]
+            with self.subTest(phone=phone):
+                self.assertEqual(400, self.save(targets=targets).status_code)
+                self.assertEqual(original, self.policy_path.read_bytes())
 
 
 if __name__ == "__main__":

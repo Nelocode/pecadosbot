@@ -8,6 +8,7 @@ const DEFAULT_DEDUPE_TTL_MS = 60 * 60 * 1000;
 const DEFAULT_REJECT_TIMEOUT_MS = 5_000;
 const DEFAULT_CONTACT_RESOLUTION_TIMEOUT_MS = 5_000;
 const DEFAULT_SEND_TIMEOUT_MS = 20_000;
+const LEGACY_CONVERSATION = Object.freeze({ scope: 'prod', revision: 'legacy' });
 const SAFE_EVENT_STATUSES = new Set([
   'offer', 'ringing', 'preaccept', 'transport', 'relaylatency', 'terminate',
   'timeout', 'reject', 'accept', 'other', 'missing',
@@ -69,6 +70,8 @@ export function createWhatsAppCallHandler({
   routeInteraction = null,
   resolveContactId = async (jid) => jid,
   deliveryAllowed = () => true,
+  resolveConversation = () => LEGACY_CONVERSATION,
+  conversationCurrent = () => true,
   serializeClaim = async operation => operation(),
   serializeInteraction = async (_contactId, operation) => operation(),
   readAudio,
@@ -99,6 +102,9 @@ export function createWhatsAppCallHandler({
   }
   if (typeof deliveryAllowed !== 'function') {
     throw new TypeError('deliveryAllowed must be a function');
+  }
+  if (typeof resolveConversation !== 'function' || typeof conversationCurrent !== 'function') {
+    throw new TypeError('conversation policy callbacks must be functions');
   }
   if (typeof serializeClaim !== 'function') {
     throw new TypeError('serializeClaim debe ser una función');
@@ -151,14 +157,24 @@ export function createWhatsAppCallHandler({
     return result;
   }
 
-  async function rejectIncomingCall(call) {
+  async function policyAllows(conversation) {
+    try {
+      return Boolean(conversation && conversation.scope !== 'blocked'
+        && await conversationCurrent(conversation));
+    } catch {
+      return false;
+    }
+  }
+
+  async function rejectIncomingCall(call, conversation) {
     if (call.offline) {
       logger.info?.('[WA CALL] Offline offer; rejection skipped');
       return 'skipped_offline';
     }
+    if (!await policyAllows(conversation)) return 'blocked_policy';
     try {
       await settleWithTimeout(
-        Promise.resolve(rejectCall(call.id, call.from)),
+        Promise.resolve(rejectCall(call.id, call.from, conversation)),
         rejectTimeoutMs,
         'El rechazo de la llamada',
       );
@@ -194,18 +210,6 @@ export function createWhatsAppCallHandler({
       return finish(call, { status: 'ignored', reason: 'group_call' }, 'group_call');
     }
 
-    const currentTime = now();
-    pruneHandledCalls(handledCalls, currentTime, dedupeTtlMs);
-    const dedupeKey = `${call.from}:${call.id}`;
-    if (handledCalls.has(dedupeKey)) {
-      logger.info?.('[WA CALL] Duplicate offer ignored');
-      return finish(call, { status: 'ignored', reason: 'duplicate' }, 'duplicate');
-    }
-
-    // Reclamar el evento antes del primer await evita respuestas simultáneas.
-    handledCalls.set(dedupeKey, currentTime);
-    const rejectionPromise = rejectIncomingCall(call);
-
     // Prefer the phone-number JID. Sending to a LID can resolve without the
     // recipient receiving or synchronizing the message on all devices.
     const replyTarget = selectReplyTarget(call);
@@ -217,6 +221,7 @@ export function createWhatsAppCallHandler({
       normalizeJid(call.from),
     ].filter(Boolean);
 
+    let rejectionPromise = Promise.resolve('blocked_policy');
     let claimed;
     try {
       claimed = await serializeClaim(async () => {
@@ -231,17 +236,40 @@ export function createWhatsAppCallHandler({
           logger.warn?.('[WA CALL] Contact mapping failed; using reply target');
         }
 
+        // Resolve PN/LID before rejection: a test recipient must never be
+        // rejected or answered under a different policy while mapping waits.
+        const conversation = await resolveConversation({
+          contactId,
+          contactAliases: [...contactAliases, contactId],
+        });
+        if (!await policyAllows(conversation)) {
+          return { ignored: { status: 'ignored', reason: 'conversation_policy_blocked' } };
+        }
+        const currentTime = now();
+        pruneHandledCalls(handledCalls, currentTime, dedupeTtlMs);
+        const dedupeKey = `${conversation.scope === 'test' ? `test:${conversation.revision}` : 'prod'}:${call.from}:${call.id}`;
+        if (handledCalls.has(dedupeKey)) {
+          return { ignored: { status: 'ignored', reason: 'duplicate' } };
+        }
+        // No await between checking and claiming the in-memory event.
+        handledCalls.set(dedupeKey, currentTime);
+        rejectionPromise = rejectIncomingCall(call, conversation);
+
         try {
           if (!await deliveryAllowed()) {
-            return { contactId, interactionDecision: null, deliveryBlocked: true };
+            return { contactId, conversation, interactionDecision: null, deliveryBlocked: true };
           }
         } catch {
-          return { contactId, interactionDecision: null, deliveryBlocked: true };
+          return { contactId, conversation, interactionDecision: null, deliveryBlocked: true };
         }
 
         let interactionDecision = null;
         if (routeInteraction) {
+          if (!await policyAllows(conversation)) {
+            return { ignored: { status: 'ignored', reason: 'conversation_policy_changed' } };
+          }
           interactionDecision = await routeInteraction({
+            conversation,
             contactId,
             contactAliases,
             eventId: `call:${call.id}`,
@@ -254,7 +282,7 @@ export function createWhatsAppCallHandler({
           });
           if (interactionDecision?.persisted === false) throw new Error('interaction_state_not_persisted');
         }
-        return { contactId, interactionDecision };
+        return { contactId, interactionDecision, conversation };
       });
     } catch {
       logger.error?.('[WA CALL] Interaction state failed');
@@ -268,6 +296,11 @@ export function createWhatsAppCallHandler({
         targetSource: replyTarget.source,
         targetKind: replyTarget.kind,
       });
+    }
+
+    if (claimed.ignored) {
+      await rejectionPromise;
+      return finish(call, claimed.ignored, claimed.ignored.reason);
     }
 
     if (claimed.deliveryBlocked) {
@@ -298,7 +331,7 @@ export function createWhatsAppCallHandler({
       });
     }
 
-    const deliveryKey = interactionDecision?.contactKey || claimed.contactId;
+    const deliveryKey = `${claimed.conversation.scope === 'test' ? `test:${claimed.conversation.revision}` : 'prod'}:${interactionDecision?.contactKey || claimed.contactId}`;
     const delivery = await serializeInteraction(deliveryKey, async () => {
       const deliveryContext = { trace_id: randomUUID(), response: 'call' };
       const result = {
@@ -335,6 +368,12 @@ export function createWhatsAppCallHandler({
       }
 
       const text = typeof callMessage.text === 'string' ? callMessage.text.trim() : '';
+      const blocked = () => ({
+        reason: 'conversation_policy_changed',
+        result: { ...result, status: 'ignored', reason: 'conversation_policy_changed' },
+        language,
+      });
+      if (!await policyAllows(claimed.conversation)) return blocked();
       const prepare = {
         text: async () => ({ text }),
         audio: async () => toWhatsAppAudioContent(await readAudio(callMessage.audio)),
@@ -345,6 +384,7 @@ export function createWhatsAppCallHandler({
       const order = configured.video ? ['video', 'text', 'audio'] : ['audio', 'text'];
       for (const component of order) {
         if (!configured[component]) continue;
+        if (!await policyAllows(claimed.conversation)) return blocked();
         let content;
         try {
           content = await prepare[component]();
@@ -357,9 +397,10 @@ export function createWhatsAppCallHandler({
           result[component] = 'missing';
           continue;
         }
+        if (!await policyAllows(claimed.conversation)) return blocked();
         try {
           await settleWithTimeout(
-            Promise.resolve(sendMessage(replyJid, content, deliveryContext)),
+            Promise.resolve(sendMessage(replyJid, content, deliveryContext, claimed.conversation)),
             sendTimeoutMs,
             `El envío de ${component} de la llamada`,
           );
